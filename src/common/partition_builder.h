@@ -1,5 +1,5 @@
 /**
- * Copyright 2021-2024, XGBoost Contributors
+ * Copyright 2021-2026, XGBoost Contributors
  * \file row_set.h
  * \brief Quick Utility to compute subset of rows
  * \author Philip Cho, Tianqi Chen
@@ -20,7 +20,6 @@
 #include "column_matrix.h"
 #include "row_set.h"  // for RowSetCollection
 #include "xgboost/context.h"
-#include "xgboost/tree_model.h"
 
 namespace xgboost::common {
 // The builder is required for samples partition to left and rights children for set of nodes
@@ -128,11 +127,7 @@ class PartitionBuilder {
       if (any_cat && is_cat) {
         // `bin_id` is the global bin index read from the column: the same value `GetGindex` finds
         // by searching the row, which is slow on sparse data. Missing values never reach here.
-        bool go_left = default_left;
-        if (bin_id > -1) {
-          go_left = Decision(node_cats, cut_values[bin_id]);
-        }
-        return go_left;
+        return Decision(node_cats, cut_values[bin_id]);
       } else {
         return bin_id <= split_cond;
       }
@@ -141,12 +136,10 @@ class PartitionBuilder {
     auto pred_approx = [&](auto ridx) {
       auto gidx = gmat.GetGindex(ridx, fid);
       bool go_left = default_left;
-      if (gidx > -1) {
-        if (is_cat) {
-          go_left = Decision(node_cats, cut_values[gidx]);
-        } else {
-          go_left = cut_values[gidx] <= nodes[node_in_set].split.split_value;
-        }
+      if (is_cat) {
+        go_left = Decision(node_cats, cut_values[gidx]);
+      } else {
+        go_left = cut_values[gidx] <= nodes[node_in_set].split.split_value;
       }
       return go_left;
     };
