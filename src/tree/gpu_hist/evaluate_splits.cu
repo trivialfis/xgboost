@@ -512,28 +512,26 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
   // feature and produce no valid split.
   std::size_t n_blocks = static_cast<std::size_t>(n_nodes) * n_features;
   dh::CachingDeviceUVector<DeviceSplitCandidate> d_splits(n_blocks);
-  if (n_blocks != 0) {
-    this->scratch_.resize(n_blocks * n_targets);
-    auto launch = [&](auto targets, auto has_cat) {
-      auto kernel = EvaluateSplitsKernel<decltype(targets)::value, decltype(has_cat)::value>;
-      CHECK_LE(n_blocks, std::numeric_limits<std::uint32_t>::max());
-      dh::LaunchKernel{static_cast<std::uint32_t>(n_blocks), dh::WarpThreads(), 0,  // NOLINT
-                       ctx->CUDACtx()->Stream()}(kernel, d_inputs, shared_inputs, d_sorted_idx,
-                                                 evaluator, dh::ToSpan(this->scratch_),
-                                                 dh::ToSpan(d_splits));
-    };
-    auto dispatch = [&](auto targets) {
-      if (shared_inputs.cat_storage_size > 0) {
-        launch(targets, std::true_type{});
-      } else {
-        launch(targets, std::false_type{});
-      }
-    };
-    if (n_targets == 1) {
-      dispatch(std::integral_constant<std::size_t, 1>{});
+  this->scratch_.resize(n_blocks * n_targets);
+  auto launch = [&](auto targets, auto has_cat) {
+    auto kernel = EvaluateSplitsKernel<decltype(targets)::value, decltype(has_cat)::value>;
+    CHECK_LE(n_blocks, std::numeric_limits<std::uint32_t>::max());
+    dh::LaunchKernel{static_cast<std::uint32_t>(n_blocks), dh::WarpThreads(), 0,  // NOLINT
+                     ctx->CUDACtx()->Stream()}(kernel, d_inputs, shared_inputs, d_sorted_idx,
+                                               evaluator, dh::ToSpan(this->scratch_),
+                                               dh::ToSpan(d_splits));
+  };
+  auto dispatch = [&](auto targets) {
+    if (shared_inputs.cat_storage_size > 0) {
+      launch(targets, std::true_type{});
     } else {
-      dispatch(std::integral_constant<std::size_t, common::dynamic_extent>{});
+      launch(targets, std::false_type{});
     }
+  };
+  if (n_targets == 1) {
+    dispatch(std::integral_constant<std::size_t, 1>{});
+  } else {
+    dispatch(std::integral_constant<std::size_t, common::dynamic_extent>{});
   }
 
   // Find the best split for each node, then calculate and persist weights and categories.
