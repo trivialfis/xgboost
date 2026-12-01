@@ -27,7 +27,6 @@ void GPUHistEvaluator::Reset(Context const *ctx, common::Span<std::uint32_t cons
   auto n_features = static_cast<bst_feature_t>(feature_segments.size() - 1);
   this->tree_evaluator_ =
       std::make_unique<TreeEvaluator>(param, n_features, ctx->Device(), n_targets);
-  this->n_targets_ = n_targets;
   this->feature_idx_.clear();
   if (feature_types.empty()) {
     return;

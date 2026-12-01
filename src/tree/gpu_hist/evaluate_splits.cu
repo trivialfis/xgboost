@@ -474,7 +474,6 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
   xgboost_NVTX_FN_RANGE();
   auto n_targets = shared_inputs.Targets();
   auto evaluator = this->GetEvaluator();
-  CHECK_EQ(n_targets, this->n_targets_);
   CHECK_EQ(n_targets, evaluator.n_targets);
   CHECK_GE(shared_inputs.n_total_bins_per_tar, 1);
   auto n_features = shared_inputs.max_active_feature;
@@ -545,7 +544,7 @@ void GPUHistEvaluator::CopyToHost(Context const *ctx, bst_node_t first_nidx, bst
                                   cudaMemcpyDeviceToHost, ctx->CUDACtx()->Stream()));
   };
   copy(this->node_weights_, &this->h_node_weights_,
-       this->n_targets_ * NodeWeightBuffer::kWeightsPerNode);
+       this->Targets() * NodeWeightBuffer::kWeightsPerNode);
   copy(this->split_cats_, &this->h_split_cats_, this->node_cat_storage_size_);
 }
 
@@ -583,7 +582,7 @@ void GPUHistEvaluator::ApplyTreeSplit(Context const *ctx, RegTree const *p_tree,
   this->AllocNodeSum(max_nidx);
   auto node_sums = dh::ToSpan(this->node_sums_);
   auto split_sums = dh::ToSpan(this->split_sums_);
-  auto n_targets = this->n_targets_;
+  auto n_targets = this->Targets();
   dh::LaunchN(n_targets * d_splits.size(), ctx->CUDACtx()->Stream(),
               [=] XGBOOST_DEVICE(std::size_t i) {
                 auto const &s = d_splits[i / n_targets];

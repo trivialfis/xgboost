@@ -12,17 +12,17 @@
 #include <memory>     // for unique_ptr
 #include <vector>     // for vector
 
-#include "../../common/categorical.h"           // for IsCat
+#include "../../common/categorical.h"            // for IsCat
 #include "../../common/cuda_pinned_allocator.h"  // for PinnedAllocator
-#include "../../common/device_helpers.cuh"      // for PinnedMemory
-#include "../../common/device_vector.cuh"       // for DeviceUVector, CachingDeviceUVector
-#include "../split_evaluator.h"                 // for TreeEvaluator, EvalParam
-#include "../updater_gpu_common.cuh"            // for DeviceSplitCandidate
-#include "expand_entry.cuh"                     // for GPUExpandEntry
-#include "quantiser.cuh"                        // for GradientQuantiser
-#include "xgboost/base.h"                       // for GradientPairInt64
-#include "xgboost/context.h"                    // for Context
-#include "xgboost/span.h"                       // for Span
+#include "../../common/device_helpers.cuh"       // for PinnedMemory
+#include "../../common/device_vector.cuh"        // for DeviceUVector, CachingDeviceUVector
+#include "../split_evaluator.h"                  // for TreeEvaluator, EvalParam
+#include "../updater_gpu_common.cuh"             // for DeviceSplitCandidate
+#include "expand_entry.cuh"                      // for GPUExpandEntry
+#include "quantiser.cuh"                         // for GradientQuantiser
+#include "xgboost/base.h"                        // for GradientPairInt64
+#include "xgboost/context.h"                     // for Context
+#include "xgboost/span.h"                        // for Span
 
 namespace xgboost {
 class RegTree;
@@ -109,8 +109,9 @@ class GPUHistEvaluator {
  private:
   using CatAlloc = common::cuda_impl::PinnedAllocator<CatWordT>;
 
+  [[nodiscard]] bst_target_t Targets() const { return this->tree_evaluator_->Targets(); }
+
   std::unique_ptr<TreeEvaluator> tree_evaluator_{nullptr};
-  bst_target_t n_targets_{0};
   // The caller synchronizes the stream after ApplyTreeSplit before the buffers are reused.
   dh::PinnedMemory h_splits_;
   dh::CachingDeviceUVector<NodeSplit> d_splits_;
@@ -177,12 +178,12 @@ class GPUHistEvaluator {
   /**
    * @brief Allocate storage for node sums up to the given node ID.
    */
-  void AllocNodeSum(bst_node_t nidx) { Grow(&this->node_sums_, nidx, this->n_targets_); }
+  void AllocNodeSum(bst_node_t nidx) { Grow(&this->node_sums_, nidx, this->Targets()); }
   [[nodiscard]] common::Span<GradientPairInt64> GetNodeSum(bst_node_t nidx) {
-    return dh::ToSpan(this->node_sums_).subspan(nidx * this->n_targets_, this->n_targets_);
+    return dh::ToSpan(this->node_sums_).subspan(nidx * this->Targets(), this->Targets());
   }
   [[nodiscard]] NodeWeightBuffer GetNodeWeights() {
-    return NodeWeightBuffer{dh::ToSpan(this->node_weights_), this->n_targets_};
+    return NodeWeightBuffer{dh::ToSpan(this->node_weights_), this->Targets()};
   }
   [[nodiscard]] common::Span<CatWordT const> GetNodeCats(bst_node_t nidx) const {
     return dh::ToSpan(this->split_cats_)
@@ -196,7 +197,7 @@ class GPUHistEvaluator {
   void CopyToHost(Context const* ctx, bst_node_t first_nidx, bst_node_t last_nidx);
   [[nodiscard]] NodeWeightBuffer GetHostNodeWeights() {
     common::Span<float> weights{this->h_node_weights_.data(), this->h_node_weights_.size()};
-    return NodeWeightBuffer{weights, this->n_targets_};
+    return NodeWeightBuffer{weights, this->Targets()};
   }
   [[nodiscard]] common::Span<CatWordT const> GetHostNodeCats(bst_node_t nidx) const {
     return common::Span{this->h_split_cats_.data(), this->h_split_cats_.size()}.subspan(
