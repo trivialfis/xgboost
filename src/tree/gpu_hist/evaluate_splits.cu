@@ -369,12 +369,7 @@ __global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
     common::Span<DeviceSplitCandidate const> d_splits, GPUHistEvaluator::NodeWeightBuffer d_weights,
     common::Span<GradientPairInt64> d_split_sums, common::Span<CatWordT> d_split_cats,
     std::size_t cat_storage_size, common::Span<GPUExpandEntry> out_splits) {
-  // Only the gain and the feature index are reduced, the winning candidate is loaded once.
-  struct Key {
-    float loss_chg;
-    std::int32_t findex;
-    std::uint32_t fi;
-  };
+  using Key = cub::KeyValuePair<bst_feature_t, float>;
   using SplitMaxT = cub::BlockReduce<Key, kBlockThreads>;
   __shared__ typename SplitMaxT::TempStorage storage;
 
@@ -382,24 +377,18 @@ __global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
   auto n_features = shared.max_active_feature;
   auto tid = threadIdx.x;
   auto node_splits = d_splits.subspan(nidx_in_set * n_features, n_features);
-  // Higher gain wins, ties are broken by the lower feature index.
-  auto op = [](Key const &lhs, Key const &rhs) {
-    if (lhs.loss_chg != rhs.loss_chg) {
-      return lhs.loss_chg > rhs.loss_chg ? lhs : rhs;
-    }
-    return lhs.findex <= rhs.findex ? lhs : rhs;
-  };
-  DeviceSplitCandidate split;
-  Key best{split.loss_chg, split.findex, std::numeric_limits<std::uint32_t>::max()};
-  for (std::uint32_t fi = tid; fi < n_features; fi += kBlockThreads) {
-    best = op(best, Key{node_splits[fi].loss_chg, node_splits[fi].findex, fi});
+  // ArgMax breaks gain ties by position. Sampled features are sorted, so the lower ID wins ties.
+  Key best{n_features, -std::numeric_limits<float>::infinity()};
+  for (std::size_t fi = tid; fi < n_features; fi += kBlockThreads) {
+    best = cub::ArgMax{}(best, Key{static_cast<bst_feature_t>(fi), node_splits[fi].loss_chg});
   }
-  best = SplitMaxT{storage}.Reduce(best, op);
+  best = SplitMaxT{storage}.Reduce(best, cub::ArgMax{});
   if (tid != 0) {
     return;
   }
-  if (best.fi < n_features) {
-    split = node_splits[best.fi];
+  DeviceSplitCandidate split;
+  if (best.key < n_features) {
+    split = node_splits[best.key];
   }
 
   auto n_targets = shared.Targets();
