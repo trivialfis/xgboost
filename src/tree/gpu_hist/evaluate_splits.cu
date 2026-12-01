@@ -41,12 +41,9 @@ XGBOOST_DEV_INLINE bst_bin_t RevBinIdx(bst_bin_t begin, bst_bin_t end, bst_bin_t
 /**
  * @brief Find the best split of one feature for one node, using a warp.
  *
- * A pass scans the histogram in one direction and scores every split point with the gain
- * shared with the CPU implementation. Only the running prefix of each target is retained
- * during the scan. With multiple targets, the child sums of the best split are restored
- * after all passes.
- *
- * @tparam kTargets Number of targets if known at compile time.
+ * A pass scans the histogram in one direction. Only the running prefix of each target is
+ * retained during the scan. With multiple targets, the child sums of the best split are
+ * restored after all passes.
  */
 template <std::size_t kTargets>
 struct EvaluateSplitAgent {
