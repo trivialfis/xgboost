@@ -324,7 +324,7 @@ __global__ __launch_bounds__(dh::WarpThreads()) void EvaluateSplitsKernel(
 
   auto lane = cuda::ptx::get_sreg_laneid();
   auto n_features = shared.max_active_feature;
-  auto nidx_in_set = blockIdx.x / n_features;
+  std::size_t nidx_in_set = blockIdx.x / n_features;
   auto const &node = nodes[nidx_in_set];
   // Features are sampled, some blocks may not have any feature to work on.
   auto fi = blockIdx.x % n_features;
@@ -368,7 +368,7 @@ __global__ __launch_bounds__(dh::WarpThreads()) void FinalizeSplitsKernel(
   using SplitMaxT = cub::WarpReduce<DeviceSplitCandidate>;
   __shared__ SplitMaxT::TempStorage storage;
 
-  auto nidx_in_set = blockIdx.x;
+  std::size_t nidx_in_set = blockIdx.x;
   auto n_features = shared.max_active_feature;
   auto lane = cuda::ptx::get_sreg_laneid();
   // Higher gain wins, ties are broken by the lower feature index.
