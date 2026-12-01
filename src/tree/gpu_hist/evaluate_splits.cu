@@ -4,16 +4,17 @@
 #include <thrust/execution_policy.h>  // for seq
 #include <thrust/fill.h>              // for fill_n
 
-#include <algorithm>                 // for max, min
-#include <cstdint>                   // for int32_t
-#include <cub/util_type.cuh>         // for KeyValuePair, Uninitialized
-#include <cub/warp/warp_reduce.cuh>  // for WarpReduce
-#include <cub/warp/warp_scan.cuh>    // for WarpScan
-#include <cuda/ptx>                  // for get_sreg_laneid
-#include <cuda/std/cmath>            // for isfinite
-#include <cuda/std/functional>       // for plus
-#include <limits>                    // for numeric_limits
-#include <type_traits>               // for integral_constant
+#include <algorithm>                   // for max, min
+#include <cstdint>                     // for int32_t
+#include <cub/block/block_reduce.cuh>  // for BlockReduce
+#include <cub/util_type.cuh>           // for KeyValuePair, Uninitialized
+#include <cub/warp/warp_reduce.cuh>    // for WarpReduce
+#include <cub/warp/warp_scan.cuh>      // for WarpScan
+#include <cuda/ptx>                    // for get_sreg_laneid
+#include <cuda/std/cmath>              // for isfinite
+#include <cuda/std/functional>         // for plus
+#include <limits>                      // for numeric_limits
+#include <type_traits>                 // for integral_constant
 
 #include "../../common/categorical.h"     // for CatBitField, UseOneHot
 #include "../../common/cuda_context.cuh"  // for CUDAContext
@@ -359,32 +360,46 @@ __global__ __launch_bounds__(dh::WarpThreads()) void EvaluateSplitsKernel(
   }
 }
 
-__global__ __launch_bounds__(dh::WarpThreads()) void FinalizeSplitsKernel(
+// One block for each node. Wide datasets have many candidates per node, a single warp
+// cannot saturate the memory bandwidth.
+template <std::int32_t kBlockThreads>
+__global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
     common::Span<EvaluateSplitInputs const> d_inputs, EvaluateSplitSharedInputs shared,
     common::Span<bst_bin_t const> d_sorted_idx, TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
     common::Span<DeviceSplitCandidate const> d_splits, GPUHistEvaluator::NodeWeightBuffer d_weights,
     common::Span<GradientPairInt64> d_split_sums, common::Span<CatWordT> d_split_cats,
     std::size_t cat_storage_size, common::Span<GPUExpandEntry> out_splits) {
-  using SplitMaxT = cub::WarpReduce<DeviceSplitCandidate>;
-  __shared__ SplitMaxT::TempStorage storage;
+  // Only the gain and the feature index are reduced, the winning candidate is loaded once.
+  struct Key {
+    float loss_chg;
+    std::int32_t findex;
+    std::uint32_t fi;
+  };
+  using SplitMaxT = cub::BlockReduce<Key, kBlockThreads>;
+  __shared__ typename SplitMaxT::TempStorage storage;
 
   std::size_t nidx_in_set = blockIdx.x;
   auto n_features = shared.max_active_feature;
-  auto lane = cuda::ptx::get_sreg_laneid();
+  auto tid = threadIdx.x;
+  auto node_splits = d_splits.subspan(nidx_in_set * n_features, n_features);
   // Higher gain wins, ties are broken by the lower feature index.
-  auto op = [](DeviceSplitCandidate const &lhs, DeviceSplitCandidate const &rhs) {
+  auto op = [](Key const &lhs, Key const &rhs) {
     if (lhs.loss_chg != rhs.loss_chg) {
       return lhs.loss_chg > rhs.loss_chg ? lhs : rhs;
     }
     return lhs.findex <= rhs.findex ? lhs : rhs;
   };
   DeviceSplitCandidate split;
-  for (auto fi = lane; fi < n_features; fi += dh::WarpThreads()) {
-    split = op(split, d_splits[nidx_in_set * n_features + fi]);
+  Key best{split.loss_chg, split.findex, std::numeric_limits<std::uint32_t>::max()};
+  for (std::uint32_t fi = tid; fi < n_features; fi += kBlockThreads) {
+    best = op(best, Key{node_splits[fi].loss_chg, node_splits[fi].findex, fi});
   }
-  split = SplitMaxT{storage}.Reduce(split, op);
-  if (lane != 0) {
+  best = SplitMaxT{storage}.Reduce(best, op);
+  if (tid != 0) {
     return;
+  }
+  if (best.fi < n_features) {
+    split = node_splits[best.fi];
   }
 
   auto n_targets = shared.Targets();
@@ -522,10 +537,11 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
   }
 
   // Find the best split for each node, then calculate and persist weights and categories.
-  dh::LaunchKernel{n_nodes, dh::WarpThreads(), 0, ctx->CUDACtx()->Stream()}(  // NOLINT
-      FinalizeSplitsKernel, d_inputs, shared_inputs, d_sorted_idx, evaluator, dh::ToSpan(d_splits),
-      this->GetNodeWeights(), dh::ToSpan(this->split_sums_), dh::ToSpan(this->split_cats_),
-      this->node_cat_storage_size_, out_splits);
+  constexpr std::int32_t kFinalizeThreads = 1024;
+  dh::LaunchKernel{n_nodes, kFinalizeThreads, 0, ctx->CUDACtx()->Stream()}(  // NOLINT
+      FinalizeSplitsKernel<kFinalizeThreads>, d_inputs, shared_inputs, d_sorted_idx, evaluator,
+      dh::ToSpan(d_splits), this->GetNodeWeights(), dh::ToSpan(this->split_sums_),
+      dh::ToSpan(this->split_cats_), this->node_cat_storage_size_, out_splits);
 }
 
 void GPUHistEvaluator::CopyToHost(Context const *ctx, bst_node_t first_nidx, bst_node_t last_nidx) {
