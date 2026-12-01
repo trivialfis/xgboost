@@ -135,7 +135,7 @@ struct EvaluateSplitAgent {
 
   // Whether the sum of the observed bins in carry differs from the node sum.
   [[nodiscard]] __device__ bool HasMissing() const {
-    for (bst_target_t t = 0; t < this->Targets(); ++t) {
+    for (bst_target_t t = 0, n_targets = this->Targets(); t < n_targets; ++t) {
       if (!(carry[t] == node.parent_sum[t])) {
         return true;
       }
