@@ -10,29 +10,29 @@
 #include <memory>     // for shared_ptr, unique_ptr
 #include <vector>     // for vector
 
-#include "../collective/aggregator.h"          // for GlobalSum
-#include "../collective/communicator-inl.h"    // for IsDistributed
-#include "../common/categorical.h"             // for CatBitField
-#include "../common/device_helpers.cuh"        // for MakeTransformIterator
-#include "../common/nvtx_utils.h"              // for xgboost_NVTX_FN_RANGE
-#include "../common/random.h"                  // for ColumnSampler
-#include "constraints.cuh"                     // for FeatureInteractionConstraintDevice
-#include "driver.h"                            // for Driver
-#include "gpu_hist/evaluate_splits.cuh"        // for GPUHistEvaluator
-#include "gpu_hist/feature_groups.cuh"         // for FeatureGroups
-#include "gpu_hist/histogram.cuh"              // for DeviceHistogramBuilder
-#include "gpu_hist/leaf_sum.cuh"               // for LeafGradSum
-#include "gpu_hist/row_partitioner.cuh"        // for RowPartitioner
-#include "gpu_hist/sampler.cuh"                // for GradientBasedSampler
-#include "hist/hist_param.h"                   // for HistMakerTrainParam
-#include "sample_position.h"                   // for SamplePosition
-#include "tree_view.h"                         // for MultiTargetTreeView
-#include "xgboost/base.h"                      // for bst_idx_t
-#include "xgboost/collective/result.h"         // for SafeColl
-#include "xgboost/context.h"                   // for Context
-#include "xgboost/gradient.h"                  // for GradientContainer
-#include "xgboost/host_device_vector.h"        // for HostDeviceVector
-#include "xgboost/tree_model.h"                // for RegTree
+#include "../collective/aggregator.h"        // for GlobalSum
+#include "../collective/communicator-inl.h"  // for IsDistributed
+#include "../common/categorical.h"           // for CatBitField
+#include "../common/device_helpers.cuh"      // for MakeTransformIterator
+#include "../common/nvtx_utils.h"            // for xgboost_NVTX_FN_RANGE
+#include "../common/random.h"                // for ColumnSampler
+#include "constraints.cuh"                   // for FeatureInteractionConstraintDevice
+#include "driver.h"                          // for Driver
+#include "gpu_hist/evaluate_splits.cuh"      // for GPUHistEvaluator
+#include "gpu_hist/feature_groups.cuh"       // for FeatureGroups
+#include "gpu_hist/histogram.cuh"            // for DeviceHistogramBuilder
+#include "gpu_hist/leaf_sum.cuh"             // for LeafGradSum
+#include "gpu_hist/row_partitioner.cuh"      // for RowPartitioner
+#include "gpu_hist/sampler.cuh"              // for GradientBasedSampler
+#include "hist/hist_param.h"                 // for HistMakerTrainParam
+#include "sample_position.h"                 // for SamplePosition
+#include "tree_view.h"                       // for MultiTargetTreeView
+#include "xgboost/base.h"                    // for bst_idx_t
+#include "xgboost/collective/result.h"       // for SafeColl
+#include "xgboost/context.h"                 // for Context
+#include "xgboost/gradient.h"                // for GradientContainer
+#include "xgboost/host_device_vector.h"      // for HostDeviceVector
+#include "xgboost/tree_model.h"              // for RegTree
 
 namespace xgboost::tree::cuda_impl {
 // Use a large number to handle external memory with deep trees.
@@ -82,16 +82,15 @@ inline void AssignNodes(RegTree const& tree, std::vector<GPUExpandEntry> const& 
 }
 
 /** @brief Calculate the gradient sum of the root node and store it in the evaluator. */
-inline void InitRootSum(Context const* ctx, linalg::MatrixView<GradientPairInt64 const> d_gpair,
+inline void CalcRootSum(Context const* ctx, linalg::MatrixView<GradientPairInt64 const> d_gpair,
                         GPUHistEvaluator* evaluator) {
   auto n_samples = d_gpair.Shape(0);
   evaluator->AllocNodeSum(RegTree::kRoot);
   auto root_sum = evaluator->GetNodeSum(RegTree::kRoot);
   CHECK_EQ(d_gpair.Shape(1), root_sum.size());
 
-  auto key_it = dh::MakeIndexTransformIter([=] XGBOOST_DEVICE(std::size_t i) {
-    return i / n_samples;
-  });
+  auto key_it =
+      dh::MakeIndexTransformIter([=] XGBOOST_DEVICE(std::size_t i) { return i / n_samples; });
   auto val_it = dh::MakeIndexTransformIter([=] XGBOOST_DEVICE(std::size_t i) -> GradientPairInt64 {
     return d_gpair(i % n_samples, i / n_samples);
   });
@@ -104,9 +103,8 @@ inline void InitRootSum(Context const* ctx, linalg::MatrixView<GradientPairInt64
                           thrust::make_discard_iterator(), dh::tbegin(root_sum));
   }
   using ReduceT = typename GradientPairInt64::ValueT;
-  auto rc = collective::GlobalSum(
-      ctx, linalg::MakeVec(reinterpret_cast<ReduceT*>(root_sum.data()), root_sum.size() * 2,
-                           ctx->Device()));
+  auto rc = collective::GlobalSum(ctx, linalg::MakeVec(reinterpret_cast<ReduceT*>(root_sum.data()),
+                                                       root_sum.size() * 2, ctx->Device()));
   collective::SafeColl(rc);
 }
 
@@ -303,7 +301,7 @@ class MultiTargetHistMaker {
 
   [[nodiscard]] GPUExpandEntry InitRoot(DMatrix* p_fmat, RegTree* p_tree) {
     xgboost_NVTX_FN_RANGE();
-    InitRootSum(this->ctx_, this->split_gpair_.View(ctx_->Device()), &this->evaluator_);
+    CalcRootSum(this->ctx_, this->split_gpair_.View(ctx_->Device()), &this->evaluator_);
 
     // Build the root histogram.
     histogram_.AllocateHistograms(ctx_, {RegTree::kRoot});
@@ -518,8 +516,7 @@ class MultiTargetHistMaker {
   }
 
   void PartitionAndBuildHist(DMatrix* p_fmat, std::vector<GPUExpandEntry> const& expand_set,
-                             std::vector<GPUExpandEntry> const& candidates,
-                             RegTree const* p_tree) {
+                             std::vector<GPUExpandEntry> const& candidates, RegTree const* p_tree) {
     if (expand_set.empty()) {
       return;
     }

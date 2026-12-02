@@ -469,7 +469,7 @@ struct GPUHistMakerDevice {
 
   GPUExpandEntry InitRoot(DMatrix* p_fmat, RegTree* p_tree) {
     this->monitor.Start(__func__);
-    cuda_impl::InitRootSum(ctx_, this->d_gpair.View(this->ctx_->Device()), &this->evaluator_);
+    cuda_impl::CalcRootSum(ctx_, this->d_gpair.View(this->ctx_->Device()), &this->evaluator_);
 
     constexpr bst_node_t kRootNIdx = RegTree::kRoot;
     histogram_.AllocateHistograms(ctx_, {kRootNIdx});
