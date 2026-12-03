@@ -223,9 +223,7 @@ __global__ __launch_bounds__(
     HistLaunchBounds::kBlockThreads,
     HistLaunchBounds::kMinBlocks) void HistogramKernel(Accessor const matrix,
                                                        FeatureGroupsAccessor const feature_groups,
-                                                       RidxIterSpan const* d_ridx_iters,
-                                                       common::Span<GradientPairInt64> const*
-                                                           node_hists,
+                                                       HistogramNode<RidxIterSpan> const* nodes,
                                                        GradientPairInt64 const* d_gpair,
                                                        bst_idx_t n_samples, bst_target_t n_targets,
                                                        bst_idx_t n_entries_per_subsegment,
@@ -247,7 +245,7 @@ __global__ __launch_bounds__(
   std::size_t const nidx_in_set = blk_idx / n_subsegments_per_segment;
 
   auto const group = feature_groups[gidx];
-  auto const d_ridx = d_ridx_iters[nidx_in_set];
+  auto const d_ridx = nodes[nidx_in_set].rows;
   bst_feature_t const feature_stride = Policy::kCompressed ? group.num_features : matrix.row_stride;
   bst_idx_t const n_segment_entries = d_ridx.size() * feature_stride;
   bst_idx_t const begin = static_cast<bst_idx_t>(subsegment_idx) * n_entries_per_subsegment;
@@ -262,7 +260,7 @@ __global__ __launch_bounds__(
   SharedHistogram smem_hist{reinterpret_cast<std::uint32_t*>(shmem),
                             Policy::kSharedMem ? group.num_bins : 0};
 
-  auto d_node_hist = node_hists[nidx_in_set];
+  auto d_node_hist = nodes[nidx_in_set].histogram;
   // With a target-major layout.
   auto gmem_hist = d_node_hist.data() + target_idx * (d_node_hist.size() / n_targets);
   // hint for PTX: atom.add.u64 -> atom.global.add.u64
@@ -406,10 +404,8 @@ struct HistKernel {
   void DispatchHist(Context const* ctx, Accessor const& matrix,
                     FeatureGroups const& h_feature_groups,
                     linalg::MatrixView<GradientPairInt64 const> gpair,
-                    std::vector<RidxIterSpan> const& h_ridx_iters,
-                    std::vector<common::Span<GradientPairInt64>> const& h_hists) {
+                    std::vector<HistogramNode<RidxIterSpan>> const& h_nodes) {
     CHECK(gpair.FContiguous());
-    CHECK_EQ(h_ridx_iters.size(), h_hists.size());
     auto feature_groups = h_feature_groups.DeviceAccessor(ctx->Device());
     // Sparse data requires one group because the kernel scans every entry in each padded row.
     CHECK(kCompressed || feature_groups.NumGroups() == 1);
@@ -419,9 +415,9 @@ struct HistKernel {
 
     // Count all rows for sub-segment sizing and find the largest node for grid sizing.
     bst_idx_t n_total_rows = 0, max_node_rows = 0;
-    for (auto const& ridx : h_ridx_iters) {
-      n_total_rows += ridx.size();
-      max_node_rows = std::max(max_node_rows, static_cast<bst_idx_t>(ridx.size()));
+    for (auto const& node : h_nodes) {
+      n_total_rows += node.rows.size();
+      max_node_rows = std::max(max_node_rows, static_cast<bst_idx_t>(node.rows.size()));
     }
     // No entry to accumulate, for example all values are missing.
     if (n_total_rows == 0 || matrix.row_stride == 0) {
@@ -444,11 +440,9 @@ struct HistKernel {
     auto n_groups = static_cast<std::uint32_t>(kCompressed ? feature_groups.NumGroups() : 1);
     bst_idx_t max_segment_entries = max_node_rows * max_group_features;
 
-    dh::TemporaryArray<RidxIterSpan> ridx_iters(h_ridx_iters.size());
-    dh::TemporaryArray<common::Span<GradientPairInt64>> hists(h_hists.size());
+    dh::TemporaryArray<HistogramNode<RidxIterSpan>> nodes(h_nodes.size());
     auto stream = ctx->CUDACtx()->Stream();
-    dh::CopyTo(h_ridx_iters, &ridx_iters, stream);
-    dh::CopyTo(h_hists, &hists, stream);
+    dh::CopyTo(h_nodes, &nodes, stream);
 
     bst_idx_t n_total_entries = n_total_rows * matrix.row_stride;
     auto const symbol_bits = matrix.SymbolBits();
@@ -461,11 +455,11 @@ struct HistKernel {
           cuda_impl::SliceSegment(n_total_entries, Policy::kBlockThreads,
                                   n_resident_blks_per_target, n_targets, shmem_bytes, symbol_bits);
       auto grid = MakeGrid(max_segment_entries, n_entries_per_subsegment, Policy::kBlockThreads,
-                           n_groups, n_targets, h_ridx_iters.size());
+                           n_groups, n_targets, h_nodes.size());
 
       dh::LaunchKernel(grid.n_blks, Policy::kBlockThreads, shmem_bytes, stream)(
-          kernel, matrix, feature_groups, ridx_iters.data().get(), hists.data().get(), d_gpair,
-          n_samples, n_targets, grid.n_entries_per_subsegment, grid.n_subsegments_per_segment);
+          kernel, matrix, feature_groups, nodes.data().get(), d_gpair, n_samples, n_targets,
+          grid.n_entries_per_subsegment, grid.n_subsegments_per_segment);
     };
 
     DispatchCudaSm(ctx->Ordinal(), [&](auto arch) {
@@ -491,26 +485,25 @@ struct HistKernel {
   void BuildHistogram(Context const* ctx, Accessor const& matrix,
                       FeatureGroups const& feature_groups,
                       linalg::MatrixView<GradientPairInt64 const> gpair,
-                      std::vector<common::Span<cuda_impl::RowIndexT const>> const& ridxs,
-                      std::vector<common::Span<GradientPairInt64>> const& hists) {
-    auto dispatch = [&](auto const& ridx_iters) {
+                      std::vector<HistogramNode<>> const& nodes) {
+    auto dispatch = [&](auto const& batch) {
       if (matrix.IsDense()) {
-        this->DispatchHist<true, true>(ctx, matrix, feature_groups, gpair, ridx_iters, hists);
+        this->DispatchHist<true, true>(ctx, matrix, feature_groups, gpair, batch);
       } else if (matrix.IsDenseCompressed()) {
-        this->DispatchHist<false, true>(ctx, matrix, feature_groups, gpair, ridx_iters, hists);
+        this->DispatchHist<false, true>(ctx, matrix, feature_groups, gpair, batch);
       } else {
-        this->DispatchHist<false, false>(ctx, matrix, feature_groups, gpair, ridx_iters, hists);
+        this->DispatchHist<false, false>(ctx, matrix, feature_groups, gpair, batch);
       }
     };
-    if (ridxs.size() == 1 && ridxs.front().size() == matrix.n_rows) {
+    if (nodes.size() == 1 && nodes.front().rows.size() == matrix.n_rows) {
       // Special optimization for the root node, the row index is the identity mapping.
-      using RidxIter = dh::counting_iterator<cuda_impl::RowIndexT>;
       CHECK_LT(matrix.base_rowid, std::numeric_limits<cuda_impl::RowIndexT>::max());
-      dispatch(std::vector<common::IterSpan<RidxIter>>{common::IterSpan{
+      auto rows = common::IterSpan{
           dh::make_counting_iterator(static_cast<cuda_impl::RowIndexT>(matrix.base_rowid)),
-          matrix.n_rows}});
+          matrix.n_rows};
+      dispatch(std::vector<HistogramNode<decltype(rows)>>{{rows, nodes.front().histogram}});
     } else {
-      dispatch(ridxs);
+      dispatch(nodes);
     }
   }
 };
@@ -533,19 +526,18 @@ void DeviceHistogramBuilder::BuildHistogram(Context const* ctx, EllpackAccessor 
                                             common::Span<cuda_impl::RowIndexT const> ridx,
                                             common::Span<GradientPairInt64> histogram) {
   this->BuildHistogram(ctx, matrix, feature_groups,
-                       linalg::MakeTensorView(ctx, linalg::kF, gpair, gpair.size(), 1), {ridx},
-                       {histogram});
+                       linalg::MakeTensorView(ctx, linalg::kF, gpair, gpair.size(), 1),
+                       {{ridx, histogram}});
 }
 
-void DeviceHistogramBuilder::BuildHistogram(
-    Context const* ctx, EllpackAccessor const& matrix, FeatureGroups const& feature_groups,
-    linalg::MatrixView<GradientPairInt64 const> gpair,
-    std::vector<common::Span<cuda_impl::RowIndexT const>> const& ridxs,
-    std::vector<common::Span<GradientPairInt64>> const& hists) {
+void DeviceHistogramBuilder::BuildHistogram(Context const* ctx, EllpackAccessor const& matrix,
+                                            FeatureGroups const& feature_groups,
+                                            linalg::MatrixView<GradientPairInt64 const> gpair,
+                                            std::vector<HistogramNode<>> const& nodes) {
   this->monitor_.Start(__func__);
   std::visit(
       [&](auto&& matrix) {
-        this->p_impl_->BuildHistogram(ctx, matrix, feature_groups, gpair, ridxs, hists);
+        this->p_impl_->BuildHistogram(ctx, matrix, feature_groups, gpair, nodes);
       },
       matrix);
   this->monitor_.Stop(__func__);

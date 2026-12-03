@@ -211,25 +211,23 @@ struct GPUHistMakerDevice {
   void BuildHist(EllpackPage const& page, std::int32_t k,
                  std::vector<bst_node_t> const& build_nidx) {
     monitor.Start(__func__);
-    std::vector<common::Span<GradientPairInt64>> h_hists;
-    std::vector<common::Span<cuda_impl::RowIndexT const>> h_ridxs;
+    std::vector<HistogramNode<>> nodes;
     for (auto nidx : build_nidx) {
       auto d_ridx = partitioners_.At(k)->GetRows(nidx);
       if (d_ridx.empty()) {
         // An external memory page or a row-split worker can have no rows for a node.
         continue;
       }
-      h_ridxs.push_back(d_ridx);
-      h_hists.push_back(histogram_.GetNodeHistogram(nidx));
+      nodes.push_back({d_ridx, histogram_.GetNodeHistogram(nidx)});
     }
-    if (h_ridxs.empty()) {
+    if (nodes.empty()) {
       monitor.Stop(__func__);
       return;
     }
 
     auto acc = page.Impl()->GetDeviceEllpack(this->ctx_, {});
     auto gpair = this->d_gpair.View(this->ctx_->Device());
-    this->histogram_.BuildHistogram(ctx_, acc, *feature_groups_, gpair, h_ridxs, h_hists);
+    this->histogram_.BuildHistogram(ctx_, acc, *feature_groups_, gpair, nodes);
     monitor.Stop(__func__);
   }
 
@@ -433,7 +431,6 @@ struct GPUHistMakerDevice {
   }
 
   void ApplySplit(std::vector<GPUExpandEntry> const& candidates, RegTree* p_tree) {
-    auto weights = this->evaluator_.GetHostNodeWeights();
     for (auto const& candidate : candidates) {
       // Sanity check - have we created a leaf with no training instances?
       if (!collective::IsDistributed() && partitioners_.Size() == 1) {
@@ -457,9 +454,9 @@ struct GPUHistMakerDevice {
       p_tree->Expand(
           {SplitInfo{nidx, static_cast<bst_feature_t>(split.findex), split.fvalue,
                      split.dir == kLeftDir, cat_bits},
-           {weights.Base(nidx)[0], static_cast<float>(candidate.left_hess + candidate.right_hess)},
-           {weights.Left(nidx)[0], static_cast<float>(candidate.left_hess)},
-           {weights.Right(nidx)[0], static_cast<float>(candidate.right_hess)},
+           {candidate.base_weight, static_cast<float>(candidate.left_hess + candidate.right_hess)},
+           {candidate.left_weight, static_cast<float>(candidate.left_hess)},
+           {candidate.right_weight, static_cast<float>(candidate.right_hess)},
            split.loss_chg});
       interaction_constraints_->Split(ctx_, nidx, split.findex, p_tree->LeftChild(nidx),
                                       p_tree->RightChild(nidx));
@@ -484,8 +481,8 @@ struct GPUHistMakerDevice {
     // Generate first split
     auto entry = this->pinned.GetSpan<GPUExpandEntry>(1);
     this->EvaluateSplits(p_fmat, *p_tree, {}, entry);
-    auto weight = this->evaluator_.GetHostNodeWeights().Base(kRootNIdx)[0];
-    p_tree->SetRoot(weight, static_cast<float>(entry[0].left_hess + entry[0].right_hess));
+    p_tree->SetRoot(entry[0].base_weight,
+                    static_cast<float>(entry[0].left_hess + entry[0].right_hess));
 
     this->monitor.Stop(__func__);
     return entry[0];

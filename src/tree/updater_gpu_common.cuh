@@ -25,7 +25,7 @@ enum DefaultDirection {
  * @brief Best split found for a node, shared by the single-target and the multi-target
  *        evaluation.
  */
-struct DeviceSplitCandidate {
+struct GPUSplitCandidate {
   float loss_chg{-std::numeric_limits<float>::max()};
   DefaultDirection dir{kLeftDir};
   int findex{-1};
@@ -36,6 +36,9 @@ struct DeviceSplitCandidate {
   bst_cat_t thresh{-1};
 
   bool is_cat{false};
+};
+
+struct DeviceSplitCandidate : GPUSplitCandidate {
   // Gradient sum of the child without missing values for each target. It's the left child
   // when missing values go right, and vice versa.
   common::Span<GradientPairInt64 const> child_sum;

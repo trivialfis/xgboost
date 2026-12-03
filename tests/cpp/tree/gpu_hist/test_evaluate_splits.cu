@@ -158,14 +158,16 @@ class EvalHelper {
       max_nidx = std::max(max_nidx, node.nidx);
     }
     evaluator.EvaluateSplits(ctx_, d_inputs, this->Shared(), max_nidx, dh::ToSpan(d_out));
-    evaluator.CopyToHost(ctx_, 0, max_nidx);
+    evaluator.CopyCategoriesToHost(ctx_, 0, max_nidx);
     ctx_->CUDACtx()->Stream().Sync();
     std::vector<GPUExpandEntry> h_out(d_out.size());
     thrust::copy(d_out.cbegin(), d_out.cend(), h_out.begin());
 
-    auto weights = evaluator.GetHostNodeWeights();
+    auto weights = evaluator.GetNodeWeights();
     auto to_vec = [](common::Span<float const> s) {
-      return std::vector<float>(s.cbegin(), s.cend());
+      std::vector<float> out(s.size());
+      dh::CopyDeviceSpanToVector(&out, s);
+      return out;
     };
     std::vector<Result> results(nodes.size());
     for (std::size_t i = 0; i < nodes.size(); ++i) {
@@ -174,13 +176,20 @@ class EvalHelper {
       auto const& split = r.entry.split;
       auto nidx = nodes[i].nidx;
       r.base_weight = to_vec(weights.Base(nidx));
-      if (split.child_sum.empty()) {
+      if (n_targets_ == 1) {
+        EXPECT_EQ(r.entry.base_weight, r.base_weight[0]);
+      }
+      if (split.findex < 0) {
         continue;
       }
       r.left_weight = to_vec(weights.Left(nidx));
       r.right_weight = to_vec(weights.Right(nidx));
-      std::vector<GradientPairInt64> child(split.child_sum.size());
-      dh::CopyDeviceSpanToVector(&child, split.child_sum);
+      if (n_targets_ == 1) {
+        EXPECT_EQ(r.entry.left_weight, r.left_weight[0]);
+        EXPECT_EQ(r.entry.right_weight, r.right_weight[0]);
+      }
+      std::vector<GradientPairInt64> child(n_targets_);
+      dh::CopyDeviceSpanToVector(&child, evaluator.GetSplitSum(nidx));
       auto parent = this->ToFixed(nodes[i].parent_sum);
       for (bst_target_t t = 0; t < n_targets_; ++t) {
         auto left = split.dir == kRightDir ? child[t] : parent[t] - child[t];
@@ -546,7 +555,7 @@ TEST(GpuHist, MultiTargetPartition) {
       MultiTargetParam(Args{{"max_cat_to_onehot", "1"}, {"max_cat_threshold", "1"}});
   EvalHelper no_split_eval{&ctx, no_split_param, {0, 4}, cut_values, {kCat}, 2};
   auto no_split = no_split_eval.EvaluateOne(node, {0});
-  ASSERT_TRUE(no_split.entry.split.child_sum.empty());
+  ASSERT_EQ(no_split.entry.split.findex, -1);
   ASSERT_FALSE(IsValidExpandEntry(no_split.entry, no_split_param, 100));
   ASSERT_EQ(no_split.base_weight, (std::vector<float>{2.25f, 1.75f}));
   ASSERT_EQ(no_split.entry.left_hess + no_split.entry.right_hess, 8.0);

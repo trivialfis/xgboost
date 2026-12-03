@@ -186,6 +186,13 @@ class DeviceHistogramStorage {
   }
 };
 
+// The rows contributing to one node and its destination histogram on device.
+template <typename Rows = common::Span<std::uint32_t const>>
+struct HistogramNode {
+  Rows rows;
+  common::Span<GradientPairInt64> histogram;
+};
+
 struct HistKernel;
 
 class DeviceHistogramBuilder {
@@ -208,14 +215,12 @@ class DeviceHistogramBuilder {
   /**
    * @brief Build histograms for multiple nodes and multiple targets.
    *
-   * @param ridxs One span of row indices for each node, empty nodes are allowed.
-   * @param hists One histogram for each node, must match `ridxs`.
+   * @param nodes Row indices and histogram storage for each node. Empty nodes are allowed.
    */
   void BuildHistogram(Context const* ctx, EllpackAccessor const& matrix,
                       FeatureGroups const& feature_groups,
                       linalg::MatrixView<GradientPairInt64 const> gpair,
-                      std::vector<common::Span<std::uint32_t const>> const& ridxs,
-                      std::vector<common::Span<GradientPairInt64>> const& hists);
+                      std::vector<HistogramNode<>> const& nodes);
 
   [[nodiscard]] auto GetNodeHistogram(bst_node_t nidx) { return hist_.GetNodeHistogram(nidx); }
 

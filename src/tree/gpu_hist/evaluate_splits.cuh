@@ -130,8 +130,7 @@ class GPUHistEvaluator {
   // while candidates are waiting in the loss-guide queue.
   dh::DeviceUVector<CatWordT> split_cats_;
   std::size_t node_cat_storage_size_{0};
-  // Host copies of node weights and categories for the scalar tree.
-  std::vector<float> h_node_weights_;
+  // Host copy of categories for the scalar tree.
   std::vector<CatWordT, CatAlloc> h_split_cats_;
   // Node-local bin indices sorted by the category score, used by partition-based splits.
   dh::DeviceUVector<bst_bin_t> sorted_idx_;
@@ -182,6 +181,9 @@ class GPUHistEvaluator {
   [[nodiscard]] common::Span<GradientPairInt64> GetNodeSum(bst_node_t nidx) {
     return dh::ToSpan(this->node_sums_).subspan(nidx * this->Targets(), this->Targets());
   }
+  [[nodiscard]] common::Span<GradientPairInt64 const> GetSplitSum(bst_node_t nidx) const {
+    return dh::ToSpan(this->split_sums_).subspan(nidx * this->Targets(), this->Targets());
+  }
   [[nodiscard]] NodeWeightBuffer GetNodeWeights() {
     return NodeWeightBuffer{dh::ToSpan(this->node_weights_), this->Targets()};
   }
@@ -191,14 +193,10 @@ class GPUHistEvaluator {
   }
 
   /**
-   * @brief Copy node weights and categories in [first_nidx, last_nidx] to the host. The
+   * @brief Copy categories in [first_nidx, last_nidx] to the host. The
    *        copy is ordered on the CUDA stream of the context.
    */
-  void CopyToHost(Context const* ctx, bst_node_t first_nidx, bst_node_t last_nidx);
-  [[nodiscard]] NodeWeightBuffer GetHostNodeWeights() {
-    common::Span<float> weights{this->h_node_weights_.data(), this->h_node_weights_.size()};
-    return NodeWeightBuffer{weights, this->Targets()};
-  }
+  void CopyCategoriesToHost(Context const* ctx, bst_node_t first_nidx, bst_node_t last_nidx);
   [[nodiscard]] common::Span<CatWordT const> GetHostNodeCats(bst_node_t nidx) const {
     return common::Span{this->h_split_cats_.data(), this->h_split_cats_.size()}.subspan(
         nidx * this->node_cat_storage_size_, this->node_cat_storage_size_);

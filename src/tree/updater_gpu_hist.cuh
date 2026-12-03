@@ -26,7 +26,6 @@
 #include "gpu_hist/sampler.cuh"              // for GradientBasedSampler
 #include "hist/hist_param.h"                 // for HistMakerTrainParam
 #include "sample_position.h"                 // for SamplePosition
-#include "tree_view.h"                       // for MultiTargetTreeView
 #include "xgboost/base.h"                    // for bst_idx_t
 #include "xgboost/collective/result.h"       // for SafeColl
 #include "xgboost/context.h"                 // for Context
@@ -166,7 +165,7 @@ inline void EvaluateSplits(Context const* ctx, common::HistogramCuts const& cuts
       cudaMemcpyAsync(h_out.data(), d_out.data(), h_out.size_bytes(), cudaMemcpyDefault, stream));
   if (!tree.IsMultiTarget()) {
     // The scalar tree is expanded on the host.
-    evaluator->CopyToHost(ctx, min_nidx, max_nidx);
+    evaluator->CopyCategoriesToHost(ctx, min_nidx, max_nidx);
   }
   // Synchronize before the input buffer goes out of scope.
   stream.Sync();
@@ -218,8 +217,7 @@ class MultiTargetHistMaker {
 
     auto acc = page.Impl()->GetDeviceEllpack(this->ctx_, {});
 
-    std::vector<common::Span<GradientPairInt64>> h_hists;
-    std::vector<common::Span<RowIndexT const>> h_ridxs;
+    std::vector<HistogramNode<>> nodes;
     // TODO(jiamingy): We can assume the histogram buffers contiguous if we don't skip
     // nodes here.
     for (auto nidx : build_nodes) {
@@ -229,12 +227,10 @@ class MultiTargetHistMaker {
         CHECK(this->batch_ptr_.size() > 2 || collective::IsDistributed());
         continue;
       }
-      h_ridxs.push_back(d_ridx);
-      h_hists.push_back(histogram_.GetNodeHistogram(nidx));
+      nodes.push_back({d_ridx, histogram_.GetNodeHistogram(nidx)});
     }
 
-    this->histogram_.BuildHistogram(this->ctx_, acc, *this->feature_groups_, d_gpair, h_ridxs,
-                                    h_hists);
+    this->histogram_.BuildHistogram(this->ctx_, acc, *this->feature_groups_, d_gpair, nodes);
   }
 
   void EvaluateSplits(RegTree const& tree, std::vector<GPUExpandEntry> const& candidates,
@@ -322,7 +318,17 @@ class MultiTargetHistMaker {
     return entry[0];
   }
 
-  void ApplySplit(std::vector<GPUExpandEntry> const& h_candidates, RegTree* p_tree) {
+  struct PartitionNodes {
+    std::vector<bst_node_t> nidx;
+    std::vector<bst_node_t> left_nidx;
+    std::vector<bst_node_t> right_nidx;
+    std::vector<SplitInfo> split_data;
+
+    explicit PartitionNodes(std::size_t n) : nidx(n), left_nidx(n), right_nidx(n), split_data(n) {}
+  };
+
+  [[nodiscard]] PartitionNodes ApplySplit(std::vector<GPUExpandEntry> const& h_candidates,
+                                          RegTree* p_tree) {
     xgboost_NVTX_FN_RANGE();
 
     CHECK(!h_candidates.empty());
@@ -356,13 +362,19 @@ class MultiTargetHistMaker {
 
     p_tree->Expand(this->ctx_, batch);
 
-    for (auto const& candidate : h_candidates) {
-      interaction_constraints_->Split(this->ctx_, candidate.nidx, candidate.split.findex,
-                                      p_tree->LeftChild(candidate.nidx),
-                                      p_tree->RightChild(candidate.nidx));
+    PartitionNodes nodes(batch.size());
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+      auto const& split = batch[i].split;
+      nodes.nidx[i] = split.nidx;
+      nodes.left_nidx[i] = p_tree->LeftChild(split.nidx);
+      nodes.right_nidx[i] = p_tree->RightChild(split.nidx);
+      nodes.split_data[i] = split;
+      interaction_constraints_->Split(this->ctx_, split.nidx, split.fidx, nodes.left_nidx[i],
+                                      nodes.right_nidx[i]);
     }
 
     this->evaluator_.ApplyTreeSplit(this->ctx_, p_tree, h_candidates);
+    return nodes;
   }
   /**
    * @brief Calculate output weights using value gradients and finalize prediction leaves.
@@ -424,64 +436,18 @@ class MultiTargetHistMaker {
                            this->param_.learning_rate);
   }
 
-  struct NodeSplitData {
-    bst_node_t nidx;
-  };
-
-  struct PartitionNodes {
-    std::vector<bst_node_t> nidx;
-    std::vector<bst_node_t> left_nidx;
-    std::vector<bst_node_t> right_nidx;
-    std::vector<NodeSplitData> split_data;
-
-    explicit PartitionNodes(std::size_t n_candidates)
-        : nidx(n_candidates),
-          left_nidx(n_candidates),
-          right_nidx(n_candidates),
-          split_data(n_candidates) {}
-  };
-
-  PartitionNodes CreatePartitionNodes(RegTree const* p_tree,
-                                      std::vector<GPUExpandEntry> const& candidates) {
-    PartitionNodes nodes(candidates.size());
-    auto split_types = p_tree->GetSplitTypes(DeviceOrd::CPU());
-    for (std::size_t i = 0, n = candidates.size(); i < n; i++) {
-      auto const& e = candidates[i];
-      nodes.nidx.at(i) = e.nidx;
-      nodes.left_nidx[i] = p_tree->LeftChild(e.nidx);
-      nodes.right_nidx[i] = p_tree->RightChild(e.nidx);
-      nodes.split_data[i] = NodeSplitData{e.nidx};
-
-      CHECK_EQ(split_types[e.nidx] == FeatureType::kCategorical, e.split.is_cat);
-    }
-    return nodes;
-  }
-
-  // TODO(jiamingy): Merge this with the single target version. Make sure copying tree
-  // data doesn't block external memory execution.
-  //
-  // Pulling in the device view has negative performance impact as we need to resize the
-  // tree internal buffers repeatedly, which invokes many small data copies and memory
-  // allocations.
   template <typename Accessor>
   struct GoLeftOp {
     Accessor d_matrix;
-    MultiTargetTreeView tree;
-    __device__ bool operator()(RowIndexT ridx, NodeSplitData const& data) const {
-      // Given a global row index, returns the node id it belongs to
-      float cut_value = d_matrix.GetFvalue(ridx, tree.SplitIndex(data.nidx));
-      // Missing value
-      bool go_left = true;
-      if (isnan(cut_value)) {
-        go_left = tree.DefaultLeft(data.nidx);
-      } else {
-        if (tree.SplitType(data.nidx) == FeatureType::kCategorical) {
-          go_left = common::Decision(tree.NodeCats(data.nidx), cut_value);
-        } else {
-          go_left = cut_value <= tree.SplitCond(data.nidx);
-        }
+    __device__ bool operator()(RowIndexT ridx, SplitInfo const& split) const {
+      float value = d_matrix.GetFvalue(ridx, split.fidx);
+      if (isnan(value)) {
+        return split.default_left;
       }
-      return go_left;
+      if (!split.categories.empty()) {
+        return common::Decision(split.categories, value);
+      }
+      return value <= split.cond;
     }
   };
 
@@ -515,20 +481,13 @@ class MultiTargetHistMaker {
     }
   }
 
-  void PartitionAndBuildHist(DMatrix* p_fmat, std::vector<GPUExpandEntry> const& expand_set,
+  void PartitionAndBuildHist(DMatrix* p_fmat, PartitionNodes const& nodes,
                              std::vector<GPUExpandEntry> const& candidates, RegTree const* p_tree) {
-    if (expand_set.empty()) {
-      return;
-    }
-
     xgboost_NVTX_FN_RANGE();
 
-    CHECK_LE(candidates.size(), expand_set.size());
+    CHECK_LE(candidates.size(), nodes.nidx.size());
     // TODO(jiamingy): Implement finalize partition using candidates instead of expand_set when
     // performing in-core training.
-
-    // Prepare for update partition
-    auto nodes = this->CreatePartitionNodes(p_tree, expand_set);
 
     std::vector<bst_node_t> build_nidx(candidates.size());
     std::vector<bst_node_t> subtraction_nidx(candidates.size());
@@ -539,16 +498,13 @@ class MultiTargetHistMaker {
 
     histogram_.AllocateHistograms(this->ctx_, build_nidx, subtraction_nidx);
 
-    // Pull to device (stats not needed for partitioning)
-    auto mt_tree = MultiTargetTreeView{this->ctx_->Device(), false, p_tree};
-
     std::int32_t k{0};
     for (auto const& page :
          p_fmat->GetBatches<EllpackPage>(this->ctx_, StaticBatch(prefetch_copy))) {
       page.Impl()->Visit(this->ctx_, {}, [&](auto&& d_acc) {
         using Acc = std::remove_reference_t<decltype(d_acc)>;
         using GoLeft = GoLeftOp<Acc>;
-        auto go_left = GoLeft{d_acc, mt_tree};
+        auto go_left = GoLeft{d_acc};
 
         // Partition rows.
         partitioners_.UpdatePositionBatch(this->ctx_, k, nodes.nidx, nodes.left_nidx,
@@ -620,7 +576,7 @@ class MultiTargetHistMaker {
     // The set of leaves that can be expanded asynchronously
     auto expand_set = driver.Pop();
     while (!expand_set.empty()) {
-      this->ApplySplit(expand_set, p_tree);
+      auto nodes = this->ApplySplit(expand_set, p_tree);
       // Get the candidates we are allowed to expand further
       // e.g. We do not bother further processing nodes whose children are beyond max depth
       std::vector<GPUExpandEntry> valid_candidates;
@@ -630,7 +586,7 @@ class MultiTargetHistMaker {
       // Allocate children nodes.
       auto new_candidates = pinned_.GetSpan(valid_candidates.size() * 2, GPUExpandEntry{});
 
-      this->PartitionAndBuildHist(p_fmat, expand_set, valid_candidates, p_tree);
+      this->PartitionAndBuildHist(p_fmat, nodes, valid_candidates, p_tree);
 
       if (!valid_candidates.empty()) {
         // The evaluation synchronizes the stream.

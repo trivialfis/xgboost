@@ -690,20 +690,18 @@ void TestBuildHistogram(bst_idx_t n_samples, bst_feature_t n_features, bst_bin_t
   builder.AllocateHistograms(&ctx, nidx);
 
   dh::device_vector<cuda_impl::RowIndexT> ridx{input.ridx};
-  std::vector<common::Span<cuda_impl::RowIndexT const>> ridxs;
-  std::vector<common::Span<GradientPairInt64>> hists;
+  std::vector<HistogramNode<>> nodes;
   std::size_t beg = 0;
   for (bst_node_t i = 0; i < n_nodes; ++i) {
-    ridxs.emplace_back(dh::ToSpan(ridx).subspan(beg, input.sizes[i]));
-    hists.push_back(builder.GetNodeHistogram(i));
+    nodes.push_back({dh::ToSpan(ridx).subspan(beg, input.sizes[i]), builder.GetNodeHistogram(i)});
     beg += input.sizes[i];
   }
   builder.BuildHistogram(&ctx, page->GetDeviceEllpack(&ctx, {}), fg, input.gpair.View(ctx.Device()),
-                         ridxs, hists);
+                         nodes);
 
   for (bst_node_t i = 0; i < n_nodes; ++i) {
-    std::vector<GradientPairInt64> got(hists[i].size());
-    dh::CopyDeviceSpanToVector(&got, hists[i]);
+    std::vector<GradientPairInt64> got(nodes[i].histogram.size());
+    dh::CopyDeviceSpanToVector(&got, nodes[i].histogram);
     ASSERT_EQ(got.size(), expected[i].size());
     for (std::size_t j = 0; j < got.size(); ++j) {
       ASSERT_EQ(got[j], expected[i][j]) << "node:" << i << " bin:" << j;

@@ -6,21 +6,25 @@
 
 #include <ostream>  // for ostream
 
-#include "../updater_gpu_common.cuh"  // for DeviceSplitCandidate
+#include "../updater_gpu_common.cuh"  // for GPUSplitCandidate
 #include "xgboost/base.h"             // for bst_node_t
 
 namespace xgboost::tree {
 /**
- * @brief Split entry for both scalar and vector leaves. Node weights and gradient sums are
- *        stored in the evaluator, indexed by the node ID.
+ * @brief Split entry for both scalar and vector leaves. Vector weights and gradient sums
+ *        stay in the evaluator, indexed by node ID.
  */
 struct GPUExpandEntry {
   bst_node_t nidx{0};
   bst_node_t depth{0};
-  DeviceSplitCandidate split;
+  GPUSplitCandidate split;
   // Sum of hessians across all targets for the left and right children.
   double left_hess{0};
   double right_hess{0};
+  // Weights needed to expand a scalar tree on the host.
+  float base_weight{0};
+  float left_weight{0};
+  float right_weight{0};
 
   [[nodiscard]] float GetLossChange() const { return split.loss_chg; }
   [[nodiscard]] bst_node_t GetNodeId() const { return nidx; }

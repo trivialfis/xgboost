@@ -407,6 +407,9 @@ __global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
   // have an actul split.
   out = GPUExpandEntry{nidx, input.depth, split, parent_hess, 0.0};
 
+  if (n_targets == 1) {
+    out.base_weight = base_weight[0];
+  }
   if (split.child_sum.empty()) {
     return;
   }
@@ -445,6 +448,10 @@ __global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
     right_weight[t] = rw;
     left_hess += left.GetHess();
     right_hess += right.GetHess();
+  }
+  if (n_targets == 1) {
+    out.left_weight = left_weight[0];
+    out.right_weight = right_weight[0];
   }
   out.left_hess = left_hess;
   out.right_hess = right_hess;
@@ -527,25 +534,22 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
       dh::ToSpan(this->split_cats_), this->node_cat_storage_size_, out_splits);
 }
 
-void GPUHistEvaluator::CopyToHost(Context const *ctx, bst_node_t first_nidx, bst_node_t last_nidx) {
+void GPUHistEvaluator::CopyCategoriesToHost(Context const *ctx, bst_node_t first_nidx,
+                                            bst_node_t last_nidx) {
   CHECK_LE(first_nidx, last_nidx);
-  auto copy = [&](auto const &d_vec, auto *h_vec, std::size_t n_per_node) {
-    if (n_per_node == 0) {
-      return;
-    }
-    auto required = static_cast<std::size_t>(last_nidx + 1) * n_per_node;
-    CHECK_GE(d_vec.size(), required);
-    if (h_vec->size() < required) {
-      h_vec->resize(required);
-    }
-    auto offset = static_cast<std::size_t>(first_nidx) * n_per_node;
-    auto n_bytes = (required - offset) * sizeof(*h_vec->data());
-    dh::safe_cuda(cudaMemcpyAsync(h_vec->data() + offset, d_vec.data() + offset, n_bytes,
-                                  cudaMemcpyDeviceToHost, ctx->CUDACtx()->Stream()));
-  };
-  copy(this->node_weights_, &this->h_node_weights_,
-       this->Targets() * NodeWeightBuffer::kWeightsPerNode);
-  copy(this->split_cats_, &this->h_split_cats_, this->node_cat_storage_size_);
+  auto stride = this->node_cat_storage_size_;
+  if (stride == 0) {
+    return;
+  }
+  auto required = static_cast<std::size_t>(last_nidx + 1) * stride;
+  CHECK_GE(this->split_cats_.size(), required);
+  if (this->h_split_cats_.size() < required) {
+    this->h_split_cats_.resize(required);
+  }
+  auto offset = static_cast<std::size_t>(first_nidx) * stride;
+  dh::safe_cuda(cudaMemcpyAsync(
+      this->h_split_cats_.data() + offset, this->split_cats_.data() + offset,
+      (required - offset) * sizeof(CatWordT), cudaMemcpyDeviceToHost, ctx->CUDACtx()->Stream()));
 }
 
 void GPUHistEvaluator::ApplyTreeSplit(Context const *ctx, RegTree const *p_tree,
@@ -577,8 +581,7 @@ void GPUHistEvaluator::ApplyTreeSplit(Context const *ctx, RegTree const *p_tree,
                                                                        weights.Right(s.nidx)[t]};
                                    });
 
-  // Assign the node sums for the next evaluation. Use the persistent split sums instead of
-  // the candidate's child sum, which can be stale in the loss-guide policy.
+  // Read the saved split sum by node ID, including for entries queued by loss-guide.
   this->AllocNodeSum(max_nidx);
   auto node_sums = dh::ToSpan(this->node_sums_);
   auto split_sums = dh::ToSpan(this->split_sums_);
