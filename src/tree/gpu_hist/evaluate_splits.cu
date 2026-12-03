@@ -407,12 +407,12 @@ __global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
   // have an actul split.
   out = GPUExpandEntry{nidx, input.depth, split, parent_hess, 0.0};
 
-  auto node_cats = d_split_cats.subspan(nidx * cat_storage_size, cat_storage_size);
-  thrust::fill_n(thrust::seq, node_cats.data(), node_cats.size(), CatWordT{0});
   if (split.child_sum.empty()) {
     return;
   }
   if (split.is_cat) {
+    auto node_cats = d_split_cats.subspan(nidx * cat_storage_size, cat_storage_size);
+    thrust::fill_n(thrust::seq, node_cats.data(), node_cats.size(), CatWordT{0});
     common::CatBitField cats{node_cats};
     auto fidx = split.findex;
     if (!shared.IsPartition(fidx)) {
