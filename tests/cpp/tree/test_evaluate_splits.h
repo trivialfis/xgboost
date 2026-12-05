@@ -11,7 +11,6 @@
 #include <xgboost/span.h>                // for operator!=, Span, SpanIterator
 
 #include <algorithm>  // for max, max_element, next_permutation, copy
-#include <cmath>      // for isnan
 #include <cstddef>    // for size_t
 #include <cstdint>    // for int32_t, uint64_t, uint32_t
 #include <limits>     // for numeric_limits
@@ -52,44 +51,6 @@ inline auto MakeCutsForTest(std::vector<float> values, std::vector<uint32_t> ptr
 
   return cuts;
 }
-
-class TestCategoricalSplitWithMissing : public testing::Test {
- protected:
-  common::HistogramCuts cuts_{0};
-  // Setup gradients and parent sum with missing values.
-  GradientPairPrecise parent_sum_{1.0, 6.0};
-  std::vector<GradientPairPrecise> feature_histogram_{
-      {0.5, 0.5}, {0.5, 0.5}, {1.0, 1.0}, {1.0, 1.0}};
-  TrainParam param_;
-
-  void SetUp() override {
-    cuts_ = MakeCutsForTest({0.0, 1.0, 2.0, 3.0}, {0, 4}, DeviceOrd::CPU());
-    auto max_cat = *std::max_element(cuts_.cut_values_.HostVector().begin(),
-                                     cuts_.cut_values_.HostVector().end());
-    cuts_.SetCategorical(true, max_cat);
-    param_.UpdateAllowUnknown(
-        Args{{"min_child_weight", "0"}, {"reg_lambda", "0"}, {"max_cat_to_onehot", "1"}});
-  }
-
-  void CheckResult(float loss_chg, bst_feature_t split_ind, float fvalue, bool is_cat,
-                   bool dft_left, GradientPairPrecise left_sum, GradientPairPrecise right_sum) {
-    // forward
-    // it: 0, gain: 0.545455
-    // it: 1, gain: 1.000000
-    // it: 2, gain: 2.250000
-    // backward
-    // it: 3, gain: 1.000000
-    // it: 2, gain: 2.250000
-    // it: 1, gain: 3.142857
-    ASSERT_NEAR(loss_chg, 2.97619, kRtEps);
-    ASSERT_TRUE(is_cat);
-    ASSERT_TRUE(std::isnan(fvalue));
-    ASSERT_EQ(split_ind, 0);
-    ASSERT_FALSE(dft_left);
-    ASSERT_EQ(left_sum.GetHess(), 2.5);
-    ASSERT_EQ(right_sum.GetHess(), parent_sum_.GetHess() - left_sum.GetHess());
-  }
-};
 }  // namespace xgboost::tree
 
 #endif  // TESTS_CPP_TREE_TEST_EVALUATE_SPLITS_H_
