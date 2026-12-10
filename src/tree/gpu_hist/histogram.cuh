@@ -124,7 +124,7 @@ class DeviceHistogramStorage {
                                                             std::vector<bst_node_t> const& nodes);
 
  public:
-  void Reset(bst_bin_t bins, std::size_t max_cached, std::size_t workspace_bytes);
+  void Reset(bst_bin_t n_total_bins, std::size_t max_cached, std::size_t workspace_bytes);
   [[nodiscard]] bool HistogramExists(bst_node_t nidx) const { return nodes_.count(nidx) != 0; }
   [[nodiscard]] bst_bin_t Bins() const { return bins_; }
   // A cache miss requires two free histogram slots per parent.

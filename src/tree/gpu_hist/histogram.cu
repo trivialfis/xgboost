@@ -541,21 +541,21 @@ struct HistKernel {
   }
 };
 
-void DeviceHistogramStorage::Reset(bst_bin_t bins, std::size_t max_cached,
+void DeviceHistogramStorage::Reset(bst_bin_t n_total_bins, std::size_t max_cached,
                                    std::size_t workspace_bytes) {
   // Two slots suffice for a split, including when its parent has been evicted.
   auto slots = std::max<std::size_t>(
-      2, workspace_bytes / sizeof(GradientPairInt64) / std::max<bst_bin_t>(bins, 1));
+      2, workspace_bytes / sizeof(GradientPairInt64) / std::max<bst_bin_t>(n_total_bins, 1));
   nodes_.clear();
   retained_.clear();
-  if (bins != bins_ || allocated_ > slots) {
+  if (n_total_bins != bins_ || allocated_ > slots) {
     blocks_.clear();
     allocated_ = 0;
   }
   for (auto& block : blocks_) {
     block->free = {{0, block->slots}};
   }
-  bins_ = bins;
+  bins_ = n_total_bins;
   max_slots_ = slots;
   max_cached_ = max_cached;
 }
@@ -712,7 +712,7 @@ void DeviceHistogramBuilder::Reset(Context const* ctx, std::size_t max_cached_hi
   this->monitor_.Start(__func__);
   this->p_impl_ = std::make_unique<HistKernel>(ctx, force_global_memory);
   // Shared by retained parents and the contiguous child histograms for the current batch.
-  constexpr std::size_t kWorkspaceBytes = std::size_t{256} << 20;
+  constexpr std::size_t kWorkspaceBytes = std::size_t{2048} << 20;
   this->hist_.Reset(n_total_bins, max_cached_hist_nodes, kWorkspaceBytes);
   this->monitor_.Stop(__func__);
 }
