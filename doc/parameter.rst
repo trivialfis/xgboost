@@ -291,18 +291,12 @@ Parameters for Non-Exact Tree Methods
 
   Maximum number of cached nodes for histogram. This can be used with the ``hist`` and the ``approx`` tree methods.
 
-  On GPU, the default caches up to 4096 nodes and targets 2 GiB of cached histograms,
-  based on the total number of bins and split targets. At least one node can be cached.
-  A batch that does not fit in the cache uses a separate overflow buffer. Its capacity
-  grows to fit the largest such batch and is reused for smaller batches. This buffer
-  and temporary allocations can use additional GPU memory. An explicit value overrides
-  the automatic node limit.
+  On GPU, the default targets 2 GiB based on the total number of bins and split targets, up to 4096 nodes. An explicit value overrides the automatic limit.
 
   .. versionadded:: 2.0.0
 
   - Do not set this parameter unless you are getting an out-of-memory (OOM) error when training deep trees. Reducing the cache can significantly degrade performance.
   - If you are training vector leaf models with a large number of targets and cannot fit the histogram in memory, consider using ``multi_projection_ratio`` (see :doc:`/tutorials/multioutput`) instead of setting this parameter.
-  - After 3.0, this parameter affects GPU algorithms as well.
 
 
 .. _cat-param:

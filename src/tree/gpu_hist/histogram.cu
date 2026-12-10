@@ -541,14 +541,13 @@ struct HistKernel {
   }
 };
 
-void DeviceHistogramStorage::Reset(bst_bin_t n_total_bins, std::size_t max_cached,
-                                   std::size_t workspace_bytes) {
-  // Two slots suffice for a split, including when its parent has been evicted.
-  auto slots = std::max<std::size_t>(
-      2, workspace_bytes / sizeof(GradientPairInt64) / std::max<bst_bin_t>(n_total_bins, 1));
+void DeviceHistogramStorage::Reset(bst_bin_t n_total_bins, std::size_t max_cached) {
+  max_cached_ = max_cached;
+  // A cache miss needs two child slots even when only one node may be retained.
+  max_slots_ = std::max<std::size_t>(2, max_cached);
   nodes_.clear();
   retained_.clear();
-  if (n_total_bins != bins_ || allocated_ > slots) {
+  if (n_total_bins != bins_ || allocated_ > max_slots_) {
     blocks_.clear();
     allocated_ = 0;
   }
@@ -556,8 +555,6 @@ void DeviceHistogramStorage::Reset(bst_bin_t n_total_bins, std::size_t max_cache
     block->free = {{0, block->slots}};
   }
   bins_ = n_total_bins;
-  max_slots_ = slots;
-  max_cached_ = max_cached;
 }
 
 void DeviceHistogramStorage::Block::TakeRun(std::size_t start, std::size_t count) {
@@ -723,9 +720,7 @@ void DeviceHistogramBuilder::Reset(Context const* ctx, std::size_t max_cached_hi
                                    bst_bin_t n_total_bins, bool force_global_memory) {
   this->monitor_.Start(__func__);
   this->p_impl_ = std::make_unique<HistKernel>(ctx, force_global_memory);
-  // Shared by retained parents and the contiguous child histograms for the current batch.
-  constexpr std::size_t kWorkspaceBytes = std::size_t{2048} << 20;
-  this->hist_.Reset(n_total_bins, max_cached_hist_nodes, kWorkspaceBytes);
+  this->hist_.Reset(n_total_bins, max_cached_hist_nodes);
   this->monitor_.Stop(__func__);
 }
 

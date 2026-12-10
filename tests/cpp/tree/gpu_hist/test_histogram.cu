@@ -65,21 +65,26 @@ TEST(Histogram, CacheLimit) {
   EXPECT_EQ(param.MaxCachedHistNodes(DeviceOrd::CPU(), 1 << 20), 65536);
 
   param.UpdateAllowUnknown(Args{{"max_cached_hist_node", "300"}});
-  EXPECT_EQ(param.MaxCachedHistNodes(device, 1 << 20), 300);
+  auto limit = param.MaxCachedHistNodes(device, 1 << 20);
+  EXPECT_EQ(limit, 300);
+  DeviceHistogramStorage histogram;
+  histogram.Reset(1 << 20, limit);
+  EXPECT_EQ(histogram.MaxBatchSize(), 150);
 }
 
-TEST(Histogram, BatchCrossesCacheLimit) {
+TEST(Histogram, BatchSharesCacheLimit) {
   auto ctx = MakeCUDACtx(0);
   DeviceHistogramStorage histogram;
   constexpr bst_bin_t bins = 128;
-  histogram.Reset(bins, 4, 5 * bins * sizeof(GradientPairInt64));
-  histogram.AllocateHistograms(&ctx, {0, 1, 2});
-  histogram.AllocateHistograms(&ctx, {3, 4});
-  ASSERT_EQ(histogram.GetNodeHistogram(3).data() + bins, histogram.GetNodeHistogram(4).data());
+  histogram.Reset(bins, 5);
+  ASSERT_EQ(histogram.MaxBatchSize(), 2);
+  histogram.AllocateHistograms(&ctx, {0, 1, 2, 3, 4});
   for (bst_node_t node = 0; node < 5; ++node) {
     histogram.Retain(node, 0);
   }
-  ASSERT_TRUE(histogram.HistogramExists(2));
+  // Reserving a child slot in the full pool evicts the last equal-priority node.
+  auto batch = histogram.AllocateChildren(&ctx, {{0, 5, 6}});
+  ASSERT_EQ(batch.build, (std::vector<bst_node_t>{5}));
   ASSERT_TRUE(histogram.HistogramExists(3));
   ASSERT_FALSE(histogram.HistogramExists(4));
 }
@@ -88,7 +93,7 @@ TEST(Histogram, ReuseBatchStorage) {
   auto ctx = MakeCUDACtx(0);
   DeviceHistogramStorage histogram;
   constexpr bst_bin_t bins = 128;
-  histogram.Reset(bins, 1, 4 * bins * sizeof(GradientPairInt64));
+  histogram.Reset(bins, 4);
   histogram.AllocateHistograms(&ctx, {0});
   histogram.Retain(0, 1);
   histogram.AllocateHistograms(&ctx, {3, 4, 5});
@@ -105,9 +110,8 @@ TEST(Histogram, ReuseBatchStorage) {
 TEST(Histogram, DeviceHistogramStorage) {
   auto ctx = MakeCUDACtx(0);
   constexpr std::size_t bins = 128;
-  constexpr auto bytes = bins * sizeof(GradientPairInt64);
   DeviceHistogramStorage hist;
-  hist.Reset(bins, 2, 6 * bytes);
+  hist.Reset(bins, 6);
   ASSERT_EQ(hist.MaxBatchSize(), 3);
   hist.AllocateHistograms(&ctx, {0, 1});
   auto* first = hist.GetNodeHistogram(0).data();
@@ -119,24 +123,25 @@ TEST(Histogram, DeviceHistogramStorage) {
   hist.Release(0);
   hist.Retain(2, 4);
   hist.Retain(3, 2);
-  hist.Release(4);
-  hist.Release(5);
-  ASSERT_FALSE(hist.HistogramExists(1));  // The lower-priority queued leaf was evicted.
-  hist.AllocateHistograms(&ctx, {6, 7});
+  hist.Retain(4, 2);
+  hist.Retain(5, 2);
+  auto children = hist.AllocateChildren(&ctx, {{8, 6, 7}});
+  ASSERT_EQ(children.build, (std::vector<bst_node_t>{6, 7}));
+  ASSERT_FALSE(hist.HistogramExists(1));              // The lower-priority queued leaf was evicted.
   ASSERT_EQ(hist.GetNodeHistogram(6).data(), first);  // Reuse the two coalesced slots.
   ASSERT_EQ(hist.GetNodeHistogram(2).data(), batch);  // A queued parent did not move.
-  hist.Reset(bins, 2, 6 * bytes);
+  hist.Reset(bins, 6);
   ASSERT_FALSE(hist.HistogramExists(2));
   hist.AllocateHistograms(&ctx, {0, 1, 2, 3, 4, 5});  // Combine the empty blocks.
   ASSERT_EQ(hist.GetNodeHistogram(5).data(), hist.GetNodeHistogram(0).data() + 5 * bins);
 
   // Evicting parent 4 while making room adds its sibling to the contiguous build.
-  hist.Reset(bins, 6, 6 * bytes);
+  hist.Reset(bins, 6);
   hist.AllocateHistograms(&ctx, {0, 1, 2, 3, 4, 5});
   for (bst_node_t i = 0; i < 6; ++i) {
     hist.Retain(i, 0);
   }
-  auto children = hist.AllocateChildren(&ctx, {{4, 6, 9}, {1, 7, 10}, {0, 8, 11}});
+  children = hist.AllocateChildren(&ctx, {{4, 6, 9}, {1, 7, 10}, {0, 8, 11}});
   ASSERT_EQ(children.build, (std::vector<bst_node_t>{6, 9, 7, 8}));
   ASSERT_EQ(children.to_reduce.size(), 4 * bins);
   for (std::size_t i = 0; i < children.build.size(); ++i) {
@@ -147,7 +152,7 @@ TEST(Histogram, DeviceHistogramStorage) {
   ASSERT_FALSE(hist.HistogramExists(3));
 
   // A two-slot workspace can expand both a retained parent and a missing parent.
-  hist.Reset(bins, 2, bytes);
+  hist.Reset(bins, 1);
   ASSERT_EQ(hist.MaxBatchSize(), 1);
   hist.AllocateHistograms(&ctx, {0});
   auto* parent = hist.GetNodeHistogram(0).data();
@@ -157,6 +162,8 @@ TEST(Histogram, DeviceHistogramStorage) {
   ASSERT_FALSE(hist.HistogramExists(0));
   hist.Retain(1, 0);
   hist.Retain(2, 0);
+  ASSERT_TRUE(hist.HistogramExists(1));
+  ASSERT_FALSE(hist.HistogramExists(2));
   children = hist.AllocateChildren(&ctx, {{3, 4, 5}});
   ASSERT_EQ(children.build, (std::vector<bst_node_t>{4, 5}));
 }
@@ -190,10 +197,13 @@ TEST(Histogram, SubtractionTrick) {
   // Only the higher-priority child keeps a histogram for its own split.
   histogram.Retain(1, 2);
   histogram.Retain(2, 1);
-  batch = histogram.AllocateChildren(&ctx, {{1, 3, 4}, {2, 5, 6}});
-  ASSERT_EQ(batch.build, (std::vector<bst_node_t>{3, 5, 6}));
-  ASSERT_EQ(histogram.GetNodeHistogram(6).data(),
-            histogram.GetNodeHistogram(3).data() + 2 * n_bins);
+  batch = histogram.AllocateChildren(&ctx, {{1, 3, 4}});
+  ASSERT_EQ(batch.build, (std::vector<bst_node_t>{3}));
+  histogram.Release(3);
+  histogram.Release(4);
+  batch = histogram.AllocateChildren(&ctx, {{2, 5, 6}});
+  ASSERT_EQ(batch.build, (std::vector<bst_node_t>{5, 6}));
+  ASSERT_EQ(histogram.GetNodeHistogram(6).data(), histogram.GetNodeHistogram(5).data() + n_bins);
 }
 
 TEST(Histogram, ZeroOnAllocate) {
