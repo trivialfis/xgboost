@@ -546,14 +546,17 @@ void DeviceHistogramStorage::Reset(bst_bin_t n_total_bins, std::size_t max_slots
   max_slots_ = std::max<std::size_t>(2, max_slots);
   nodes_.clear();
   retained_.clear();
-  if (n_total_bins != bins_ || allocated_ > max_slots_) {
+  std::size_t total_slots = 0;
+  for (auto const& block : blocks_) {
+    total_slots += block.slots;
+  }
+  if (n_total_bins != n_total_bins_ || total_slots > max_slots_) {
     blocks_.clear();
-    allocated_ = 0;
   }
   for (auto& block : blocks_) {
-    block->free = {{0, block->slots}};
+    block.free = {{0, block.slots}};
   }
-  bins_ = n_total_bins;
+  n_total_bins_ = n_total_bins;
 }
 
 void DeviceHistogramStorage::Block::TakeRun(std::size_t start, std::size_t count) {
@@ -583,17 +586,19 @@ void DeviceHistogramStorage::Block::ReleaseSlot(std::size_t slot) {
 }
 
 auto DeviceHistogramStorage::TryReserveRun(std::size_t count) -> Location {
-  CHECK_GT(bins_, 0);
+  CHECK_GT(n_total_bins_, 0);
   Location first{};
   std::size_t best = std::numeric_limits<std::size_t>::max();
-  std::size_t nonempty_slots = 0;
-  for (auto const& block : blocks_) {
-    if (!block->Empty()) {
-      nonempty_slots += block->slots;
+  std::size_t total_slots = 0;
+  std::size_t slots_in_nonempty_blocks = 0;
+  for (auto& block : blocks_) {
+    total_slots += block.slots;
+    if (!block.Empty()) {
+      slots_in_nonempty_blocks += block.slots;
     }
-    for (auto [start, length] : block->free) {
+    for (auto [start, length] : block.free) {
       if (length >= count && length < best) {
-        first = {block.get(), start};
+        first = {&block, start};
         best = length;
       }
     }
@@ -602,27 +607,25 @@ auto DeviceHistogramStorage::TryReserveRun(std::size_t count) -> Location {
     first.block->TakeRun(first.slot, count);
     return first;
   }
-  if (count > max_slots_ - nonempty_slots) {
+  if (count > max_slots_ - slots_in_nonempty_blocks) {
+    // Cannot allocate, not enough contiguous free blocks.
     return {};
   }
-  if (count > max_slots_ - allocated_) {
+  if (count > max_slots_ - total_slots) {
     // Release empty blocks before replacing them with a single contiguous allocation.
-    blocks_.erase(std::remove_if(blocks_.begin(), blocks_.end(),
-                                 [](auto const& block) { return block->Empty(); }),
-                  blocks_.end());
-    allocated_ = nonempty_slots;
+    blocks_.remove_if([](Block const& block) { return block.Empty(); });
+    total_slots = slots_in_nonempty_blocks;
   }
-  auto slots = std::min(max_slots_ - allocated_, std::max(count, allocated_ / 2));
-  blocks_.push_back(std::make_unique<Block>(slots, bins_));
-  allocated_ += slots;
-  blocks_.back()->TakeRun(0, count);
-  return {blocks_.back().get(), 0};
+  auto slots = std::min(max_slots_ - total_slots, std::max(count, total_slots / 2));
+  auto& block = blocks_.emplace_back(slots, n_total_bins_);
+  block.TakeRun(0, count);
+  return {&block, 0};
 }
 
 auto DeviceHistogramStorage::ZeroRun(Context const* ctx, Location first, std::size_t count) const
     -> common::Span<GradientPairInt64> {
-  common::Span<GradientPairInt64> histograms{first.block->data.data() + first.slot * bins_,
-                                             count * bins_};
+  common::Span<GradientPairInt64> histograms{first.block->data.data() + first.slot * n_total_bins_,
+                                             count * n_total_bins_};
   dh::safe_cuda(
       cudaMemsetAsync(histograms.data(), 0, histograms.size_bytes(), ctx->CUDACtx()->Stream()));
   return histograms;
@@ -652,10 +655,10 @@ HistogramBatch DeviceHistogramStorage::AllocateChildren(Context const* ctx,
   CHECK_LE(splits.size(), this->MaxBatchSize());
   Location next{};
   while (true) {
-    auto missing = std::count_if(splits.cbegin(), splits.cend(), [&](auto const& split) {
+    auto n_missings = std::count_if(splits.cbegin(), splits.cend(), [&](auto const& split) {
       return !this->HistogramExists(split.parent);
     });
-    auto count = splits.size() + missing;
+    auto count = splits.size() + n_missings;
     next = this->TryReserveRun(count);
     if (next.block) {
       batch.to_reduce = this->ZeroRun(ctx, next, count);
@@ -705,7 +708,7 @@ void DeviceHistogramStorage::Retain(bst_node_t nidx, float priority) {
 
 common::Span<GradientPairInt64> DeviceHistogramStorage::GetNodeHistogram(bst_node_t nidx) const {
   auto const& loc = nodes_.at(nidx);
-  return {loc.block->data.data() + loc.slot * bins_, static_cast<std::size_t>(bins_)};
+  return {loc.block->data.data() + loc.slot * n_total_bins_, static_cast<std::size_t>(n_total_bins_)};
 }
 
 DeviceHistogramBuilder::DeviceHistogramBuilder() { monitor_.Init(__func__); }

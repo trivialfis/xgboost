@@ -6,6 +6,7 @@
 #include <cstddef>       // for size_t
 #include <cstdint>       // for int32_t
 #include <cuda/std/bit>  // for bit_cast
+#include <list>          // for list
 #include <map>           // for map
 #include <memory>        // for unique_ptr
 #include <set>           // for set
@@ -106,6 +107,7 @@ class DeviceHistogramStorage {
     explicit Block(std::size_t slots, std::size_t bins)
         : data{slots * bins}, slots{slots}, free{{0, slots}} {}
     [[nodiscard]] bool Empty() const { return free.size() == 1 && free.begin()->second == slots; }
+    // Take (allocate) a consecutive run of slots.
     void TakeRun(std::size_t start, std::size_t count);
     void ReleaseSlot(std::size_t slot);
   };
@@ -115,12 +117,12 @@ class DeviceHistogramStorage {
     float priority{0};
   };
 
-  std::vector<std::unique_ptr<Block>> blocks_;
+  std::list<Block> blocks_;
   std::map<bst_node_t, Location> nodes_;
   // Lowest priority first. On ties retain the earlier node.
   std::set<std::pair<float, bst_node_t>> retained_;
-  std::size_t allocated_{0}, max_slots_{0};
-  bst_bin_t bins_{0};
+  std::size_t max_slots_{0};
+  bst_bin_t n_total_bins_{0};
 
   // Reserve contiguous slots. A null block means eviction is needed.
   [[nodiscard]] Location TryReserveRun(std::size_t count);
@@ -130,7 +132,7 @@ class DeviceHistogramStorage {
  public:
   void Reset(bst_bin_t n_total_bins, std::size_t max_slots);
   [[nodiscard]] bool HistogramExists(bst_node_t nidx) const { return nodes_.count(nidx) != 0; }
-  [[nodiscard]] bst_bin_t Bins() const { return bins_; }
+  [[nodiscard]] bst_bin_t Bins() const { return n_total_bins_; }
   // A cache miss requires two free histogram slots per parent.
   [[nodiscard]] std::size_t MaxBatchSize() const { return max_slots_ / 2; }
   common::Span<GradientPairInt64> AllocateHistograms(Context const* ctx,
