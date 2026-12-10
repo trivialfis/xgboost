@@ -119,7 +119,7 @@ class DeviceHistogramStorage {
   std::map<bst_node_t, Location> nodes_;
   // Lowest priority first. On ties retain the earlier node.
   std::set<std::pair<float, bst_node_t>> retained_;
-  std::size_t allocated_{0}, max_slots_{0}, max_cached_{0};
+  std::size_t allocated_{0}, max_slots_{0};
   bst_bin_t bins_{0};
 
   // Reserve contiguous slots. A null block means eviction is needed.
@@ -128,7 +128,7 @@ class DeviceHistogramStorage {
                                                         std::size_t count) const;
 
  public:
-  void Reset(bst_bin_t n_total_bins, std::size_t max_cached);
+  void Reset(bst_bin_t n_total_bins, std::size_t max_slots);
   [[nodiscard]] bool HistogramExists(bst_node_t nidx) const { return nodes_.count(nidx) != 0; }
   [[nodiscard]] bst_bin_t Bins() const { return bins_; }
   // A cache miss requires two free histogram slots per parent.

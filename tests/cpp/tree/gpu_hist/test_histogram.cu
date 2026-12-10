@@ -163,9 +163,11 @@ TEST(Histogram, DeviceHistogramStorage) {
   hist.Retain(1, 0);
   hist.Retain(2, 0);
   ASSERT_TRUE(hist.HistogramExists(1));
-  ASSERT_FALSE(hist.HistogramExists(2));
+  ASSERT_TRUE(hist.HistogramExists(2));
   children = hist.AllocateChildren(&ctx, {{3, 4, 5}});
   ASSERT_EQ(children.build, (std::vector<bst_node_t>{4, 5}));
+  ASSERT_FALSE(hist.HistogramExists(1));
+  ASSERT_FALSE(hist.HistogramExists(2));
 }
 
 TEST(Histogram, SubtractionTrick) {
@@ -173,7 +175,6 @@ TEST(Histogram, SubtractionTrick) {
   bst_bin_t n_bins = 16;
 
   DeviceHistogramBuilder histogram;
-  // Retain at most one queued leaf between batches.
   histogram.Reset(&ctx, /*max_cached_hist_nodes=*/1, n_bins, false);
   histogram.AllocateHistograms(&ctx, {0});
 
@@ -194,7 +195,7 @@ TEST(Histogram, SubtractionTrick) {
     ASSERT_EQ(v, (GradientPairInt64{7, 16}));
   }
 
-  // Only the higher-priority child keeps a histogram for its own split.
+  // Reserving a slot for node 3 evicts the lower-priority node 2.
   histogram.Retain(1, 2);
   histogram.Retain(2, 1);
   batch = histogram.AllocateChildren(&ctx, {{1, 3, 4}});

@@ -541,10 +541,9 @@ struct HistKernel {
   }
 };
 
-void DeviceHistogramStorage::Reset(bst_bin_t n_total_bins, std::size_t max_cached) {
-  max_cached_ = max_cached;
-  // A cache miss needs two child slots even when only one node may be retained.
-  max_slots_ = std::max<std::size_t>(2, max_cached);
+void DeviceHistogramStorage::Reset(bst_bin_t n_total_bins, std::size_t max_slots) {
+  // A cache miss needs a slot for each child.
+  max_slots_ = std::max<std::size_t>(2, max_slots);
   nodes_.clear();
   retained_.clear();
   if (n_total_bins != bins_ || allocated_ > max_slots_) {
@@ -702,9 +701,6 @@ void DeviceHistogramStorage::Release(bst_node_t nidx) {
 void DeviceHistogramStorage::Retain(bst_node_t nidx, float priority) {
   nodes_.at(nidx).priority = priority;
   retained_.emplace(priority, -nidx);
-  if (retained_.size() > max_cached_) {
-    this->Release(-retained_.begin()->second);
-  }
 }
 
 common::Span<GradientPairInt64> DeviceHistogramStorage::GetNodeHistogram(bst_node_t nidx) const {
