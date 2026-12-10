@@ -563,9 +563,9 @@ void DeviceHistogramStorage::Reset(bst_bin_t n_total_bins, std::size_t max_cache
 void DeviceHistogramStorage::Block::TakeRun(std::size_t start, std::size_t count) {
   auto run = free.extract(start);
   if (run.mapped() > count) {
-    run.key() += count;
-    run.mapped() -= count;
-    free.insert(std::move(run));
+    run.key() += count;           // move the starting index
+    run.mapped() -= count;        // reduce the number of free slots
+    free.insert(std::move(run));  // put back to run
   }
 }
 

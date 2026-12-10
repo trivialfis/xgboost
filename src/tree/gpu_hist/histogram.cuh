@@ -100,7 +100,8 @@ class DeviceHistogramStorage {
   struct Block {
     dh::DeviceUVector<GradientPairInt64> data;
     std::size_t slots;
-    // Free runs, indexed by first slot. Adjacent runs are coalesced on release.
+    // Free runs. Adjacent runs are coalesced on release.
+    // Map: starting slot index -> number of consecutive free slots in the run.
     std::map<std::size_t, std::size_t> free;
     explicit Block(std::size_t slots, std::size_t bins)
         : data{slots * bins}, slots{slots}, free{{0, slots}} {}
