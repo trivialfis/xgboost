@@ -671,21 +671,24 @@ HistogramBatch DeviceHistogramStorage::AllocateChildren(Context const* ctx,
   }
   auto assign_child = [&](bst_node_t child) {
     CHECK(nodes_.emplace(child, next).second);
+    auto* histogram = next.block->data.data() + next.slot * n_total_bins_;
     ++next.slot;
     batch.build.push_back(child);
+    return histogram;
   };
   for (auto const& split : splits) {
-    assign_child(split.build);
+    auto const* built = assign_child(split.build);
     auto parent = nodes_.extract(split.parent);
     if (parent.empty()) {
       assign_child(split.sibling);
       continue;
     }
-    retained_.erase({parent.mapped().priority, -split.parent});
+    auto [block, slot, priority] = parent.mapped();
+    auto* sibling = block->data.data() + slot * n_total_bins_;
+    retained_.erase({priority, -split.parent});
     parent.key() = split.sibling;
     CHECK(nodes_.insert(std::move(parent)).inserted);
-    batch.subtract.push_back(
-        {this->GetNodeHistogram(split.sibling).data(), this->GetNodeHistogram(split.build).data()});
+    batch.subtract.push_back({sibling, built});
   }
   return batch;
 }
