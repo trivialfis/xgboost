@@ -105,6 +105,8 @@ class DeviceHistogramStorage {
     explicit Block(std::size_t slots, std::size_t bins)
         : data{slots * bins}, slots{slots}, free{{0, slots}} {}
     [[nodiscard]] bool Empty() const { return free.size() == 1 && free.begin()->second == slots; }
+    void TakeRun(std::size_t start, std::size_t count);
+    void ReleaseSlot(std::size_t slot);
   };
   struct Location {
     Block* block;
@@ -119,9 +121,10 @@ class DeviceHistogramStorage {
   std::size_t allocated_{0}, max_slots_{0}, max_cached_{0};
   bst_bin_t bins_{0};
 
-  // An empty result for a nonempty request means eviction is needed.
-  [[nodiscard]] common::Span<GradientPairInt64> TryAllocate(Context const* ctx,
-                                                            std::vector<bst_node_t> const& nodes);
+  // Reserve contiguous slots. A null block means eviction is needed.
+  [[nodiscard]] Location TryReserveRun(std::size_t count);
+  [[nodiscard]] common::Span<GradientPairInt64> ZeroRun(Context const* ctx, Location first,
+                                                        std::size_t count) const;
 
  public:
   void Reset(bst_bin_t n_total_bins, std::size_t max_cached, std::size_t workspace_bytes);

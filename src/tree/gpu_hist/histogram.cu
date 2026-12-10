@@ -560,120 +560,16 @@ void DeviceHistogramStorage::Reset(bst_bin_t n_total_bins, std::size_t max_cache
   max_cached_ = max_cached;
 }
 
-common::Span<GradientPairInt64> DeviceHistogramStorage::TryAllocate(
-    Context const* ctx, std::vector<bst_node_t> const& nodes) {
-  if (nodes.empty()) {
-    return {};
+void DeviceHistogramStorage::Block::TakeRun(std::size_t start, std::size_t count) {
+  auto run = free.extract(start);
+  if (run.mapped() > count) {
+    run.key() += count;
+    run.mapped() -= count;
+    free.insert(std::move(run));
   }
-  CHECK_GT(bins_, 0);
-  auto n = nodes.size();
-  Block* selected = nullptr;
-  std::size_t offset = 0;
-  std::size_t best = std::numeric_limits<std::size_t>::max();
-  auto reclaimable = max_slots_ - allocated_;
-  for (auto const& block : blocks_) {
-    if (block->Empty()) {
-      reclaimable += block->slots;
-    }
-    for (auto [start, length] : block->free) {
-      if (length >= n && length < best) {
-        selected = block.get();
-        offset = start;
-        best = length;
-      }
-    }
-  }
-  if (!selected) {
-    if (n > reclaimable) {
-      return {};
-    }
-    if (n > max_slots_ - allocated_) {
-      // Empty allocations can be combined into a larger contiguous batch. Release them
-      // before allocating its replacement so both allocations never count against the budget.
-      blocks_.erase(std::remove_if(blocks_.begin(), blocks_.end(),
-                                   [&](auto const& block) {
-                                     if (!block->Empty()) {
-                                       return false;
-                                     }
-                                     allocated_ -= block->slots;
-                                     return true;
-                                   }),
-                    blocks_.end());
-    }
-    CHECK_LE(n, max_slots_ - allocated_);
-    // Grow in independent blocks. Existing histograms remain at stable addresses.
-    best = std::min(max_slots_ - allocated_, std::max(n, allocated_ / 2));
-    blocks_.push_back(std::make_unique<Block>(best, bins_));
-    selected = blocks_.back().get();
-    allocated_ += best;
-  }
-
-  selected->free.erase(offset);
-  if (best > n) {
-    selected->free.emplace(offset + n, best - n);
-  }
-  common::Span<GradientPairInt64> histograms{selected->data.data() + offset * bins_, n * bins_};
-  dh::safe_cuda(
-      cudaMemsetAsync(histograms.data(), 0, histograms.size_bytes(), ctx->CUDACtx()->Stream()));
-  for (auto node : nodes) {
-    CHECK(nodes_.emplace(node, Location{selected, offset++}).second);
-  }
-  return histograms;
 }
 
-common::Span<GradientPairInt64> DeviceHistogramStorage::AllocateHistograms(
-    Context const* ctx, std::vector<bst_node_t> const& nodes) {
-  auto histograms = this->TryAllocate(ctx, nodes);
-  CHECK_EQ(histograms.size(), nodes.size() * bins_);
-  return histograms;
-}
-
-HistogramBatch DeviceHistogramStorage::AllocateChildren(Context const* ctx,
-                                                        std::vector<HistogramSplit> const& splits) {
-  HistogramBatch batch;
-  if (splits.empty()) {
-    return batch;
-  }
-  CHECK_LE(splits.size(), this->MaxBatchSize());
-  while (true) {
-    batch.build.clear();
-    for (auto const& split : splits) {
-      batch.build.push_back(split.build);
-      if (!this->HistogramExists(split.parent)) {
-        batch.build.push_back(split.sibling);
-      }
-    }
-    batch.to_reduce = this->TryAllocate(ctx, batch.build);
-    if (!batch.to_reduce.empty()) {
-      break;
-    }
-    // The evicted node may be a parent in this batch. Reconsider its sibling on retry.
-    CHECK(!retained_.empty());
-    this->Release(-retained_.begin()->second);
-  }
-  for (auto const& split : splits) {
-    auto parent = nodes_.extract(split.parent);
-    if (!parent.empty()) {
-      retained_.erase({parent.mapped().priority, -split.parent});
-      parent.key() = split.sibling;
-      CHECK(nodes_.insert(std::move(parent)).inserted);
-      batch.subtract.push_back({this->GetNodeHistogram(split.sibling).data(),
-                                this->GetNodeHistogram(split.build).data()});
-    }
-  }
-  return batch;
-}
-
-void DeviceHistogramStorage::Release(bst_node_t nidx) {
-  auto it = nodes_.find(nidx);
-  if (it == nodes_.end()) {
-    return;  // It may already have been evicted.
-  }
-  auto [block, slot, priority] = it->second;
-  retained_.erase({priority, -nidx});
-  nodes_.erase(it);
-
-  auto& free = block->free;
+void DeviceHistogramStorage::Block::ReleaseSlot(std::size_t slot) {
   auto next = free.lower_bound(slot);
   std::size_t length = 1;
   if (next != free.end() && next->first == slot + 1) {
@@ -688,6 +584,122 @@ void DeviceHistogramStorage::Release(bst_node_t nidx) {
     }
   }
   free.emplace_hint(next, slot, length);
+}
+
+auto DeviceHistogramStorage::TryReserveRun(std::size_t count) -> Location {
+  CHECK_GT(bins_, 0);
+  Location first{};
+  std::size_t best = std::numeric_limits<std::size_t>::max();
+  std::size_t nonempty_slots = 0;
+  for (auto const& block : blocks_) {
+    if (!block->Empty()) {
+      nonempty_slots += block->slots;
+    }
+    for (auto [start, length] : block->free) {
+      if (length >= count && length < best) {
+        first = {block.get(), start};
+        best = length;
+      }
+    }
+  }
+  if (first.block) {
+    first.block->TakeRun(first.slot, count);
+    return first;
+  }
+  if (count > max_slots_ - nonempty_slots) {
+    return {};
+  }
+  if (count > max_slots_ - allocated_) {
+    // Release empty blocks before replacing them with a single contiguous allocation.
+    blocks_.erase(std::remove_if(blocks_.begin(), blocks_.end(),
+                                 [](auto const& block) { return block->Empty(); }),
+                  blocks_.end());
+    allocated_ = nonempty_slots;
+  }
+  auto slots = std::min(max_slots_ - allocated_, std::max(count, allocated_ / 2));
+  blocks_.push_back(std::make_unique<Block>(slots, bins_));
+  allocated_ += slots;
+  blocks_.back()->TakeRun(0, count);
+  return {blocks_.back().get(), 0};
+}
+
+auto DeviceHistogramStorage::ZeroRun(Context const* ctx, Location first, std::size_t count) const
+    -> common::Span<GradientPairInt64> {
+  common::Span<GradientPairInt64> histograms{first.block->data.data() + first.slot * bins_,
+                                             count * bins_};
+  dh::safe_cuda(
+      cudaMemsetAsync(histograms.data(), 0, histograms.size_bytes(), ctx->CUDACtx()->Stream()));
+  return histograms;
+}
+
+common::Span<GradientPairInt64> DeviceHistogramStorage::AllocateHistograms(
+    Context const* ctx, std::vector<bst_node_t> const& nodes) {
+  if (nodes.empty()) {
+    return {};
+  }
+  auto next = this->TryReserveRun(nodes.size());
+  CHECK(next.block);
+  auto histograms = this->ZeroRun(ctx, next, nodes.size());
+  for (auto node : nodes) {
+    CHECK(nodes_.emplace(node, next).second);
+    ++next.slot;
+  }
+  return histograms;
+}
+
+HistogramBatch DeviceHistogramStorage::AllocateChildren(Context const* ctx,
+                                                        std::vector<HistogramSplit> const& splits) {
+  HistogramBatch batch;
+  if (splits.empty()) {
+    return batch;
+  }
+  CHECK_LE(splits.size(), this->MaxBatchSize());
+  Location next{};
+  while (true) {
+    auto missing = std::count_if(splits.cbegin(), splits.cend(), [&](auto const& split) {
+      return !this->HistogramExists(split.parent);
+    });
+    auto count = splits.size() + missing;
+    next = this->TryReserveRun(count);
+    if (next.block) {
+      batch.to_reduce = this->ZeroRun(ctx, next, count);
+      batch.build.reserve(count);
+      break;
+    }
+    // The evicted node may be a parent in this batch. Reconsider its sibling on retry.
+    CHECK(!retained_.empty());
+    this->Release(-retained_.begin()->second);
+  }
+  auto assign_child = [&](bst_node_t child) {
+    CHECK(nodes_.emplace(child, next).second);
+    ++next.slot;
+    batch.build.push_back(child);
+  };
+  for (auto const& split : splits) {
+    assign_child(split.build);
+    auto parent = nodes_.extract(split.parent);
+    if (parent.empty()) {
+      assign_child(split.sibling);
+      continue;
+    }
+    retained_.erase({parent.mapped().priority, -split.parent});
+    parent.key() = split.sibling;
+    CHECK(nodes_.insert(std::move(parent)).inserted);
+    batch.subtract.push_back(
+        {this->GetNodeHistogram(split.sibling).data(), this->GetNodeHistogram(split.build).data()});
+  }
+  return batch;
+}
+
+void DeviceHistogramStorage::Release(bst_node_t nidx) {
+  auto it = nodes_.find(nidx);
+  if (it == nodes_.end()) {
+    return;  // It may already have been evicted.
+  }
+  auto [block, slot, priority] = it->second;
+  retained_.erase({priority, -nidx});
+  nodes_.erase(it);
+  block->ReleaseSlot(slot);
 }
 
 void DeviceHistogramStorage::Retain(bst_node_t nidx, float priority) {
